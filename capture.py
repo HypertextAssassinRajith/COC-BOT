@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes
+import math
+import random
 import time
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -191,13 +193,75 @@ def capture_window(
         return None, info, f"Capture failed: {exc}"
 
 
-def check_corner_failsafe() -> bool:
-    """Return True if the user moved the cursor to the top-left corner (0..5, 0..5)."""
+def get_cursor_pos() -> Tuple[int, int]:
+    """Return the current desktop cursor (x, y) coordinates."""
     try:
         x, y = win32api.GetCursorPos()
-        return x <= 5 and y <= 5
+        return int(x), int(y)
     except Exception:
-        return False
+        return 0, 0
+
+
+def check_corner_failsafe() -> bool:
+    """Return True if the user moved the cursor to the top-left corner (0..5, 0..5)."""
+    x, y = get_cursor_pos()
+    return x <= 5 and y <= 5
+
+
+def _apply_jitter(info: WindowInfo, sx: int, sy: int, jitter_px: int) -> Tuple[int, int]:
+    if jitter_px <= 0:
+        return sx, sy
+    jx = sx + random.randint(-jitter_px, jitter_px)
+    jy = sy + random.randint(-jitter_px, jitter_px)
+    min_x, max_x = info.client_x + 1, info.client_x + max(1, info.width - 2)
+    min_y, max_y = info.client_y + 1, info.client_y + max(1, info.height - 2)
+    return max(min_x, min(max_x, jx)), max(min_y, min(max_y, jy))
+
+
+def move_cursor_human(
+    tx: int,
+    ty: int,
+    human_like: bool = True,
+    duration: Optional[float] = None,
+) -> Tuple[int, int]:
+    """Move cursor smoothly along a curved Bezier path (or instantly if human_like=False)."""
+    if not human_like:
+        win32api.SetCursorPos((tx, ty))
+        return tx, ty
+
+    x0, y0 = get_cursor_pos()
+    dist = math.hypot(tx - x0, ty - y0)
+    if dist < 6:
+        win32api.SetCursorPos((tx, ty))
+        return tx, ty
+
+    # Scale movement duration naturally with distance while staying snappy in battles
+    if duration is None:
+        dur = max(0.06, min(0.24, 0.05 + dist / 3500.0)) * random.uniform(0.85, 1.20)
+    else:
+        dur = max(0.04, min(1.2, float(duration)))
+
+    # Perpendicular quadratic Bezier control point for natural arc
+    mx, my = (x0 + tx) / 2.0, (y0 + ty) / 2.0
+    dx, dy = tx - x0, ty - y0
+    perp_scale = random.uniform(-0.18, 0.18)
+    cx = mx - dy * perp_scale
+    cy = my + dx * perp_scale
+
+    steps = max(8, min(36, int(dur * 110)))
+    step_sleep = dur / steps
+    for i in range(1, steps + 1):
+        raw_t = i / float(steps)
+        # Smoothstep ease-in-out
+        t = raw_t * raw_t * (3.0 - 2.0 * raw_t)
+        inv = 1.0 - t
+        px = int(round(inv * inv * x0 + 2 * inv * t * cx + t * t * tx))
+        py = int(round(inv * inv * y0 + 2 * inv * t * cy + t * t * ty))
+        win32api.SetCursorPos((px, py))
+        time.sleep(step_sleep)
+
+    win32api.SetCursorPos((tx, ty))
+    return tx, ty
 
 
 def focus_window(hwnd: int) -> None:
@@ -228,21 +292,32 @@ def click_norm(
     focus: bool = True,
     delay: float = 0.06,
     count: int = 1,
+    human_like: bool = True,
+    jitter_px: int = 4,
 ) -> Tuple[int, int]:
-    """Perform one or more rapid left clicks at normalized coordinates inside the game client area."""
+    """Perform one or more left clicks at normalized coordinates inside the game client area."""
     if focus:
         focus_window(info.hwnd)
     sx, sy = norm_to_screen(info, x_norm, y_norm)
     taps = max(1, min(20, int(count)))
-    win32api.SetCursorPos((sx, sy))
-    time.sleep(0.03)
+    j_px = max(0, int(jitter_px)) if human_like else 0
+
+    first_x, first_y = _apply_jitter(info, sx, sy, j_px)
+    move_cursor_human(first_x, first_y, human_like=human_like)
+    last_x, last_y = first_x, first_y
+
     for i in range(taps):
+        if i > 0 and j_px > 0:
+            last_x, last_y = _apply_jitter(info, sx, sy, min(3, j_px))
+            win32api.SetCursorPos((last_x, last_y))
+        hold_t = random.uniform(0.025, 0.055) if human_like else 0.03
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-        time.sleep(0.03)
+        time.sleep(hold_t)
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
         if i + 1 < taps:
-            time.sleep(max(0.04, delay))
-    return sx, sy
+            gap = max(0.035, delay) * (random.uniform(0.8, 1.25) if human_like else 1.0)
+            time.sleep(gap)
+    return last_x, last_y
 
 
 def hold_norm(
@@ -251,14 +326,19 @@ def hold_norm(
     y_norm: float,
     duration: float = 0.8,
     focus: bool = True,
+    human_like: bool = True,
+    jitter_px: int = 4,
 ) -> Tuple[int, int]:
     """Press and hold the left mouse button at normalized coordinates (ideal for rapid troop spam)."""
     if focus:
         focus_window(info.hwnd)
     sx, sy = norm_to_screen(info, x_norm, y_norm)
+    sx, sy = _apply_jitter(info, sx, sy, max(0, int(jitter_px)) if human_like else 0)
     hold_sec = max(0.1, min(4.0, float(duration)))
-    win32api.SetCursorPos((sx, sy))
-    time.sleep(0.03)
+    if human_like:
+        hold_sec *= random.uniform(0.92, 1.08)
+    move_cursor_human(sx, sy, human_like=human_like)
+    time.sleep(0.02)
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     time.sleep(hold_sec)
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
@@ -274,6 +354,8 @@ def deploy_line_norm(
     count: int = 6,
     delay: float = 0.06,
     focus: bool = True,
+    human_like: bool = True,
+    jitter_px: int = 4,
 ) -> list[Tuple[int, int]]:
     """Tap evenly spaced points along a line segment (ideal for spreading troops along an edge)."""
     if focus:
@@ -281,20 +363,21 @@ def deploy_line_norm(
     taps = max(2, min(25, int(count)))
     sx1, sy1 = norm_to_screen(info, x1_norm, y1_norm)
     sx2, sy2 = norm_to_screen(info, x2_norm, y2_norm)
+    j_px = max(0, int(jitter_px)) if human_like else 0
     points: list[Tuple[int, int]] = []
 
     for i in range(taps):
         t = i / float(taps - 1)
         cx = int(round(sx1 + (sx2 - sx1) * t))
         cy = int(round(sy1 + (sy2 - sy1) * t))
-        win32api.SetCursorPos((cx, cy))
-        time.sleep(0.02)
+        cx, cy = _apply_jitter(info, cx, cy, j_px)
+        move_cursor_human(cx, cy, human_like=human_like, duration=0.05 if i > 0 else None)
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-        time.sleep(0.025)
+        time.sleep(random.uniform(0.02, 0.04) if human_like else 0.025)
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
         points.append((cx, cy))
         if i + 1 < taps:
-            time.sleep(max(0.03, delay))
+            time.sleep(max(0.025, delay) * (random.uniform(0.8, 1.25) if human_like else 1.0))
     return points
 
 
@@ -306,25 +389,40 @@ def scroll_norm(
     repeats: int = 1,
     delay: float = 0.05,
     focus: bool = True,
+    human_like: bool = True,
 ) -> Tuple[int, int]:
     """Send mouse wheel scroll notches inside the game window (negative delta = zoom out)."""
     if focus:
         focus_window(info.hwnd)
     sx, sy = norm_to_screen(info, x_norm, y_norm)
-    win32api.SetCursorPos((sx, sy))
-    time.sleep(0.03)
+    move_cursor_human(sx, sy, human_like=human_like)
+    time.sleep(0.02)
     steps = max(1, min(25, int(repeats)))
     wheel_delta = int(delta) if int(delta) != 0 else -120
     for i in range(steps):
         win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, wheel_delta, 0)
         if i + 1 < steps:
-            time.sleep(max(0.03, delay))
+            time.sleep(max(0.03, delay) * (random.uniform(0.8, 1.25) if human_like else 1.0))
     return sx, sy
 
 
-def zoom_out_village(info: WindowInfo, notches: int = 12, focus: bool = True) -> Tuple[int, int]:
+def zoom_out_village(
+    info: WindowInfo,
+    notches: int = 12,
+    focus: bool = True,
+    human_like: bool = True,
+) -> Tuple[int, int]:
     """Zoom all the way out on Google Play Games on PC using mouse wheel notches."""
-    return scroll_norm(info, 0.5, 0.5, delta=-120, repeats=max(1, int(notches)), delay=0.04, focus=focus)
+    return scroll_norm(
+        info,
+        0.5,
+        0.5,
+        delta=-120,
+        repeats=max(1, int(notches)),
+        delay=0.04,
+        focus=focus,
+        human_like=human_like,
+    )
 
 
 def drag_norm(
@@ -335,26 +433,22 @@ def drag_norm(
     y2_norm: float,
     duration: float = 0.45,
     focus: bool = True,
+    human_like: bool = True,
+    jitter_px: int = 4,
 ) -> Tuple[Tuple[int, int], Tuple[int, int]]:
     """Perform a smooth drag between two normalized coordinates inside the game window."""
     if focus:
         focus_window(info.hwnd)
     sx1, sy1 = norm_to_screen(info, x1_norm, y1_norm)
     sx2, sy2 = norm_to_screen(info, x2_norm, y2_norm)
+    j_px = max(0, int(jitter_px)) if human_like else 0
+    sx1, sy1 = _apply_jitter(info, sx1, sy1, j_px)
+    sx2, sy2 = _apply_jitter(info, sx2, sy2, j_px)
 
-    win32api.SetCursorPos((sx1, sy1))
-    time.sleep(0.05)
+    move_cursor_human(sx1, sy1, human_like=human_like)
+    time.sleep(0.04)
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-
-    steps = max(8, int(duration * 30))
-    step_sleep = duration / steps
-    for i in range(1, steps + 1):
-        t = i / steps
-        cx = int(round(sx1 + (sx2 - sx1) * t))
-        cy = int(round(sy1 + (sy2 - sy1) * t))
-        win32api.SetCursorPos((cx, cy))
-        time.sleep(step_sleep)
-
+    move_cursor_human(sx2, sy2, human_like=True, duration=max(0.15, float(duration)))
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
     return (sx1, sy1), (sx2, sy2)
 

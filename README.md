@@ -10,8 +10,11 @@ An **OpenAI-compatible AI Vision bot** for **Clash of Clans** running natively o
 
 - **Google Play Games on PC Native Capture** — Captures the `"Clash of Clans"` Windows client directly via DPI-aware Win32 `PrintWindow` (with automatic `PIL.ImageGrab` fallback for Vulkan/hardware-accelerated rendering).
 - **Any OpenAI-Compatible Vision API** — Works with **OpenAI**, **OpenRouter**, **Google Gemini (OpenAI-compatible endpoint)**, **Groq**, **Ollama (Local)**, **LM Studio (Local)**, or any custom `/v1` endpoint.
-- **Desktop Dashboard** — Live KPI cards (`Runtime`, `AI Cycles`, `Actions`, `Gold`, `Elixir`, `Dark Elixir`), **Live AI Vision** preview with target crosshair overlays, Quick Switches, live searchable/filterable logs, and 3 themes.
-- **Safety Controls** — Dry-Run mode enabled by default, all resource-spending switches default OFF, configurable max actions per session, and an emergency **top-left corner `(0, 0)` mouse failsafe**.
+- **0.0–1.0 AI Coordinate Grid & Multi-Action Batching** — Overlays a labeled `0.0–1.0` coordinate grid on frames sent to the AI for sharp click accuracy, and lets the AI return batched `click`, `hold`, `deploy_line`, `drag`, `scroll` (mouse-wheel zoom), and `key` sequences in one API call.
+- **Attack & Loot Thresholds (`⚔ Attack` tab)** — Strategy presets (`50% Loot Maxxing`, `Balanced Farming`, `Sneaky Goblins`, `Air Spam`), minimum Gold / Elixir / Dark Elixir filters, dead-base preference, early battle-end %, hero abilities, and max Next-skip limits.
+- **Token-Saving Frame Diff & Stuck Recovery** — Skips redundant AI calls when the screen hasn't changed, and detects repeated ineffective clicks (`ESC` + zoom-out + AI recovery hint).
+- **Human-Like Input & Break Scheduler (`⏱ Schedule` tab)** — Bezier curved mouse movement with pixel jitter, **pause-on-user-mouse-move** (yields control when you move your mouse), periodic randomized breaks, active-hours window, and auto-stop session timers.
+- **Clash Rekt Bot-Style Dashboard** — Live KPI cards (`Runtime`, `AI Cycles + $ Cost`, `Actions`, `Gold/hr`, `Elixir/hr`, `Dark Elixir/hr`), **Stars per Attack (0★–3★)** strip, **Live AI Vision** preview with numbered action crosshairs, Quick Switches, live logs, and 3 themes.
 - **Secret Isolation** — Your API key is stored in `config.local.json` (gitignored), never in `config.json` or logs.
 
 ---

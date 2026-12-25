@@ -15,34 +15,48 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 LOCAL_CONFIG_FILE = os.path.join(BASE_DIR, "config.local.json")
 
-PROVIDER_PRESETS: dict[str, dict[str, str]] = {
+PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "OpenAI": {
         "base_url": "https://api.openai.com/v1",
         "model": "gpt-4o-mini",
+        "input_cost_per_1m": 0.15,
+        "output_cost_per_1m": 0.60,
     },
     "OpenRouter": {
         "base_url": "https://openrouter.ai/api/v1",
         "model": "google/gemini-2.5-flash",
+        "input_cost_per_1m": 0.15,
+        "output_cost_per_1m": 0.60,
     },
     "Google Gemini (OpenAI Compat)": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "model": "gemini-2.5-flash",
+        "input_cost_per_1m": 0.15,
+        "output_cost_per_1m": 0.60,
     },
     "Groq": {
         "base_url": "https://api.groq.com/openai/v1",
         "model": "meta-llama/llama-4-scout-17b-16e-instruct",
+        "input_cost_per_1m": 0.11,
+        "output_cost_per_1m": 0.34,
     },
     "Ollama (Local)": {
         "base_url": "http://localhost:11434/v1",
         "model": "qwen2.5vl:7b",
+        "input_cost_per_1m": 0.0,
+        "output_cost_per_1m": 0.0,
     },
     "LM Studio (Local)": {
         "base_url": "http://localhost:1234/v1",
         "model": "local-model",
+        "input_cost_per_1m": 0.0,
+        "output_cost_per_1m": 0.0,
     },
     "Custom": {
         "base_url": "https://api.openai.com/v1",
         "model": "gpt-4o-mini",
+        "input_cost_per_1m": 0.15,
+        "output_cost_per_1m": 0.60,
     },
 }
 
@@ -67,6 +81,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "skip_unchanged_frames": True,
         "frame_diff_threshold": 1.5,
         "max_skipped_cycles": 5,
+        "input_cost_per_1m": 0.15,
+        "output_cost_per_1m": 0.60,
         "custom_instructions": (
             "Prioritize collecting full gold mines, elixir collectors, dark elixir drills, "
             "and loot carts first. Dismiss harmless popups or reload screens safely. "
@@ -91,6 +107,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_esc_on_stuck": True,
         "auto_zoom_on_stuck": True,
     },
+    "schedule": {
+        "breaks_enabled": False,
+        "work_minutes": 45,
+        "break_minutes": 10,
+        "break_jitter_pct": 15,
+        "active_hours_enabled": False,
+        "active_start_hour": 8,
+        "active_end_hour": 23,
+        "stop_after_minutes": 0,
+    },
     "automation": {
         "dry_run": True,
         "collect_resources": True,
@@ -102,6 +128,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "clan_donations": False,
         "auto_zoom_out": True,
         "zoom_notches": 12,
+        "human_mouse": True,
+        "click_jitter_px": 4,
+        "pause_on_user_mouse": True,
+        "user_idle_resume_sec": 8,
         "focus_before_click": True,
         "corner_failsafe": True,
         "action_delay_sec": 0.35,

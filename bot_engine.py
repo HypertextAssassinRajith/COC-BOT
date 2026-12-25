@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import copy
 import datetime
+import math
 import os
+import random
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -20,6 +22,7 @@ from capture import (
     click_norm,
     deploy_line_norm,
     drag_norm,
+    get_cursor_pos,
     hold_norm,
     press_key,
     scroll_norm,
@@ -41,21 +44,62 @@ class SessionStats:
     recoveries: int = 0
     bases_skipped: int = 0
     attacks_started: int = 0
+    stars_0: int = 0
+    stars_1: int = 0
+    stars_2: int = 0
+    stars_3: int = 0
     errors: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
     total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
     last_latency_ms: int = 0
     screen_state: str = "Idle"
     village_name: str = ""
     gold: Optional[int] = None
     elixir: Optional[int] = None
     dark_elixir: Optional[int] = None
+    gold_gained: int = 0
+    elixir_gained: int = 0
+    dark_elixir_gained: int = 0
     builders_free: Optional[int] = None
+    on_break: bool = False
+    break_remaining_sec: int = 0
+    next_break_in_sec: int = 0
+    user_mouse_paused: bool = False
     last_enemy_loot: str = ""
     last_observation: str = "Waiting to start..."
     last_action_text: str = "-"
     capture_method: str = "-"
     window_status: str = "Not checked"
     recent_history: List[str] = field(default_factory=list)
+
+
+def is_within_active_hours(start_hour: int, end_hour: int, current_hour: int) -> bool:
+    """Return True if current_hour (0..23) falls within [start_hour, end_hour)."""
+    s = int(start_hour) % 24
+    e = int(end_hour) % 24
+    h = int(current_hour) % 24
+    if s == e:
+        return True
+    if s < e:
+        return s <= h < e
+    return h >= s or h < e
+
+
+def calculate_api_cost_usd(
+    prompt_tokens: int,
+    completion_tokens: int,
+    total_tokens: int,
+    input_cost_per_1m: float,
+    output_cost_per_1m: float,
+) -> float:
+    """Estimate API spend in USD from token usage and per-1M pricing."""
+    p = max(0, int(prompt_tokens))
+    c = max(0, int(completion_tokens))
+    if p == 0 and c == 0 and total_tokens > 0:
+        p = int(total_tokens)
+    return (p * float(input_cost_per_1m) + c * float(output_cost_per_1m)) / 1_000_000.0
 
 
 def frame_fingerprint(frame_bgr: np.ndarray) -> np.ndarray:
@@ -192,6 +236,7 @@ class BotEngine:
         self._cfg: Dict[str, Any] = {}
         self.stats = SessionStats()
         self._log_file_path: Optional[str] = None
+        self._last_bot_cursor: Optional[Tuple[int, int]] = None
 
     @property
     def is_running(self) -> bool:
@@ -313,6 +358,7 @@ class BotEngine:
         )
 
         did_startup_zoom = False
+        self._last_bot_cursor = None
         last_fp: Optional[np.ndarray] = None
         last_was_idle_wait = False
         consecutive_skips = 0
@@ -320,6 +366,13 @@ class BotEngine:
         stuck_repeat_count = 0
         consecutive_next_skips = 0
         was_in_battle = False
+        current_battle_max_stars = 0
+        prev_home_gold: Optional[int] = None
+        prev_home_elixir: Optional[int] = None
+        prev_home_de: Optional[int] = None
+
+        sched0 = cfg.get("schedule", {})
+        next_break_at = self._compute_next_break_time(sched0)
 
         try:
             while not self._stop_event.is_set():
@@ -332,6 +385,7 @@ class BotEngine:
                 ai_cfg = cfg.get("ai", {})
                 atk_cfg = cfg.get("attack", {})
                 rec_cfg = cfg.get("recovery", {})
+                sched_cfg = cfg.get("schedule", {})
                 window_title = cfg.get("window_title", "Clash of Clans")
                 interval = max(1.0, float(ai_cfg.get("cycle_interval_sec", 4.0)))
                 max_actions = int(auto_cfg.get("max_actions_per_session", 0))
@@ -339,6 +393,50 @@ class BotEngine:
                 if auto_cfg.get("corner_failsafe", True) and check_corner_failsafe():
                     self._emit_log("WARN", "Failsafe triggered (mouse in top-left corner). Stopping bot.")
                     break
+
+                # Session runtime auto-stop limit
+                stop_after_min = int(sched_cfg.get("stop_after_minutes", 0))
+                if stop_after_min > 0 and (time.time() - self.stats.started_at) >= stop_after_min * 60:
+                    self._emit_log("INFO", f"Reached scheduled session duration ({stop_after_min} min). Stopping bot.")
+                    break
+
+                # Active hours gate
+                if sched_cfg.get("active_hours_enabled", False):
+                    now_h = datetime.datetime.now().hour
+                    s_h = int(sched_cfg.get("active_start_hour", 8))
+                    e_h = int(sched_cfg.get("active_end_hour", 23))
+                    if not is_within_active_hours(s_h, e_h, now_h):
+                        self.stats.on_break = True
+                        self.stats.screen_state = f"Outside active hours ({s_h:02d}:00-{e_h:02d}:00)"
+                        self.stats.last_observation = "Waiting for active hours window..."
+                        self._emit_stats()
+                        self._sleep_interruptible(15.0)
+                        continue
+                    self.stats.on_break = False
+
+                # Break scheduler
+                if sched_cfg.get("breaks_enabled", False):
+                    if next_break_at <= 0:
+                        next_break_at = self._compute_next_break_time(sched_cfg)
+                    remaining_work = int(max(0, next_break_at - time.time()))
+                    self.stats.next_break_in_sec = remaining_work
+                    if remaining_work <= 0:
+                        self._run_scheduled_break(sched_cfg)
+                        if self._stop_event.is_set():
+                            break
+                        next_break_at = self._compute_next_break_time(sched_cfg)
+                        self._last_bot_cursor = None
+                        continue
+                else:
+                    self.stats.next_break_in_sec = 0
+                    next_break_at = 0.0
+
+                # Pause if user moved the mouse (live mode only)
+                if not auto_cfg.get("dry_run", True) and auto_cfg.get("pause_on_user_mouse", True):
+                    if self._check_and_wait_for_user_mouse(auto_cfg):
+                        if self._stop_event.is_set():
+                            break
+                        continue
 
                 if max_actions > 0 and self.stats.actions_executed >= max_actions:
                     self._emit_log("INFO", f"Reached max actions per session ({max_actions}). Stopping bot.")
@@ -363,7 +461,9 @@ class BotEngine:
                             win_info,
                             notches=notches,
                             focus=bool(auto_cfg.get("focus_before_click", True)),
+                            human_like=bool(auto_cfg.get("human_mouse", True)),
                         )
+                        self._last_bot_cursor = get_cursor_pos()
                         self._emit_log("ACTION", f"Startup auto zoom-out ({notches} wheel notches).")
                         self._sleep_interruptible(0.5)
                         frame, win_info, status_msg = capture_window(window_title)
@@ -419,15 +519,36 @@ class BotEngine:
 
                 self.stats.cycles += 1
                 self.stats.last_latency_ms = decision.latency_ms
+                self.stats.prompt_tokens += decision.prompt_tokens
+                self.stats.completion_tokens += decision.completion_tokens
                 self.stats.total_tokens += decision.tokens_used
+                self.stats.estimated_cost_usd = calculate_api_cost_usd(
+                    self.stats.prompt_tokens,
+                    self.stats.completion_tokens,
+                    self.stats.total_tokens,
+                    float(ai_cfg.get("input_cost_per_1m", 0.15)),
+                    float(ai_cfg.get("output_cost_per_1m", 0.60)),
+                )
                 self.stats.screen_state = decision.screen
                 if decision.village_name:
                     self.stats.village_name = decision.village_name
                 if decision.gold is not None:
+                    if decision.screen == "home_village":
+                        if prev_home_gold is not None and decision.gold > prev_home_gold:
+                            self.stats.gold_gained += decision.gold - prev_home_gold
+                        prev_home_gold = decision.gold
                     self.stats.gold = decision.gold
                 if decision.elixir is not None:
+                    if decision.screen == "home_village":
+                        if prev_home_elixir is not None and decision.elixir > prev_home_elixir:
+                            self.stats.elixir_gained += decision.elixir - prev_home_elixir
+                        prev_home_elixir = decision.elixir
                     self.stats.elixir = decision.elixir
                 if decision.dark_elixir is not None:
+                    if decision.screen == "home_village":
+                        if prev_home_de is not None and decision.dark_elixir > prev_home_de:
+                            self.stats.dark_elixir_gained += decision.dark_elixir - prev_home_de
+                        prev_home_de = decision.dark_elixir
                     self.stats.dark_elixir = decision.dark_elixir
                 if decision.builders_free is not None:
                     self.stats.builders_free = decision.builders_free
@@ -442,14 +563,34 @@ class BotEngine:
                     self.stats.last_enemy_loot = f"G:{eg} E:{ee} DE:{ed}"
                 self.stats.last_observation = decision.observation or "-"
 
-                # Track battle / Next-base skip telemetry
+                # Track battle / Stars per attack / Next-base skip telemetry
                 if decision.screen == "battle":
                     if not was_in_battle:
                         self.stats.attacks_started += 1
                         was_in_battle = True
+                        current_battle_max_stars = 0
+                    if decision.battle_stars is not None:
+                        current_battle_max_stars = max(
+                            current_battle_max_stars,
+                            max(0, min(3, int(decision.battle_stars))),
+                        )
                     consecutive_next_skips = 0
                 else:
-                    was_in_battle = False
+                    if was_in_battle:
+                        if current_battle_max_stars == 0:
+                            self.stats.stars_0 += 1
+                        elif current_battle_max_stars == 1:
+                            self.stats.stars_1 += 1
+                        elif current_battle_max_stars == 2:
+                            self.stats.stars_2 += 1
+                        else:
+                            self.stats.stars_3 += 1
+                        self._emit_log(
+                            "INFO",
+                            f"Battle finished: recorded {current_battle_max_stars} star(s).",
+                        )
+                        was_in_battle = False
+                        current_battle_max_stars = 0
 
                 first_act = decision.action
                 if decision.screen == "attack_search" and "next" in (first_act.reason or "").lower():
@@ -578,8 +719,12 @@ class BotEngine:
 
         dry_run = bool(auto_cfg.get("dry_run", True))
         focus = bool(auto_cfg.get("focus_before_click", True))
+        human_like = bool(auto_cfg.get("human_mouse", True))
+        jitter_px = int(auto_cfg.get("click_jitter_px", 4))
         base_delay = float(auto_cfg.get("action_delay_sec", 0.35))
         post_wait = (act.wait_after_ms / 1000.0) if act.wait_after_ms > 0 else base_delay
+        if human_like:
+            post_wait *= random.uniform(0.85, 1.20)
 
         desc = ""
         executed_label = ""
@@ -592,7 +737,16 @@ class BotEngine:
                 self._emit_log("ACTION", f"{prefix} [DRY-RUN] Would {desc}".strip())
                 executed_label = f"[DRY-RUN] {desc}"
             else:
-                sx, sy = click_norm(win_info, act.x_norm, act.y_norm, focus=focus, count=act.count)
+                sx, sy = click_norm(
+                    win_info,
+                    act.x_norm,
+                    act.y_norm,
+                    focus=focus,
+                    count=act.count,
+                    human_like=human_like,
+                    jitter_px=jitter_px,
+                )
+                self._last_bot_cursor = get_cursor_pos()
                 self.stats.actions_executed += 1
                 self._emit_log("ACTION", f"{prefix} Executed {desc} at ({sx}, {sy})".strip())
                 executed_label = f"Click{cnt_txt} ({sx},{sy}) — {act.reason}"
@@ -605,7 +759,16 @@ class BotEngine:
                 self._emit_log("ACTION", f"{prefix} [DRY-RUN] Would {desc}".strip())
                 executed_label = f"[DRY-RUN] {desc}"
             else:
-                sx, sy = hold_norm(win_info, act.x_norm, act.y_norm, duration=act.duration_sec, focus=focus)
+                sx, sy = hold_norm(
+                    win_info,
+                    act.x_norm,
+                    act.y_norm,
+                    duration=act.duration_sec,
+                    focus=focus,
+                    human_like=human_like,
+                    jitter_px=jitter_px,
+                )
+                self._last_bot_cursor = get_cursor_pos()
                 self.stats.actions_executed += 1
                 self._emit_log("ACTION", f"{prefix} Executed {desc} at ({sx}, {sy})".strip())
                 executed_label = f"Hold {act.duration_sec:.1f}s ({sx},{sy}) — {act.reason}"
@@ -636,7 +799,10 @@ class BotEngine:
                     act.y2_norm,
                     count=taps,
                     focus=focus,
+                    human_like=human_like,
+                    jitter_px=jitter_px,
                 )
+                self._last_bot_cursor = get_cursor_pos()
                 self.stats.actions_executed += 1
                 self._emit_log("ACTION", f"{prefix} Executed {desc}".strip())
                 executed_label = f"Line x{taps} — {act.reason}"
@@ -666,7 +832,10 @@ class BotEngine:
                     act.y2_norm,
                     duration=act.duration_sec,
                     focus=focus,
+                    human_like=human_like,
+                    jitter_px=jitter_px,
                 )
+                self._last_bot_cursor = get_cursor_pos()
                 self.stats.actions_executed += 1
                 self._emit_log("ACTION", f"{prefix} Executed {desc}".strip())
                 executed_label = f"Drag — {act.reason}"
@@ -682,7 +851,16 @@ class BotEngine:
                 self._emit_log("ACTION", f"{prefix} [DRY-RUN] Would {desc}".strip())
                 executed_label = f"[DRY-RUN] {desc}"
             else:
-                scroll_norm(win_info, xn, yn, delta=act.delta, repeats=act.repeats, focus=focus)
+                scroll_norm(
+                    win_info,
+                    xn,
+                    yn,
+                    delta=act.delta,
+                    repeats=act.repeats,
+                    focus=focus,
+                    human_like=human_like,
+                )
+                self._last_bot_cursor = get_cursor_pos()
                 self.stats.actions_executed += 1
                 self._emit_log("ACTION", f"{prefix} Executed {desc}".strip())
                 executed_label = f"Scroll ({direction} x{act.repeats})"
@@ -744,6 +922,73 @@ class BotEngine:
         )
         if len(self.stats.recent_history) > 20:
             self.stats.recent_history = self.stats.recent_history[-20:]
+
+    def _compute_next_break_time(self, sched_cfg: Dict[str, Any]) -> float:
+        if not sched_cfg.get("breaks_enabled", False):
+            return 0.0
+        base_sec = max(60, int(sched_cfg.get("work_minutes", 45)) * 60)
+        jitter_pct = max(0, min(50, int(sched_cfg.get("break_jitter_pct", 15)))) / 100.0
+        factor = random.uniform(1.0 - jitter_pct, 1.0 + jitter_pct)
+        return time.time() + base_sec * factor
+
+    def _run_scheduled_break(self, sched_cfg: Dict[str, Any]) -> None:
+        base_sec = max(30, int(sched_cfg.get("break_minutes", 10)) * 60)
+        jitter_pct = max(0, min(50, int(sched_cfg.get("break_jitter_pct", 15)))) / 100.0
+        dur = max(30, int(round(base_sec * random.uniform(1.0 - jitter_pct, 1.0 + jitter_pct))))
+        self.stats.on_break = True
+        self._emit_log("INFO", f"Scheduled break started ({dur // 60}m {dur % 60}s) — AI calls paused.")
+        end_at = time.time() + dur
+        while time.time() < end_at and not self._stop_event.is_set():
+            rem = max(0, int(end_at - time.time()))
+            self.stats.break_remaining_sec = rem
+            mins, secs = divmod(rem, 60)
+            self.stats.screen_state = f"On Break ({mins:02d}:{secs:02d} left)"
+            self.stats.last_observation = f"Scheduled break active — resuming in {mins:02d}:{secs:02d}"
+            self._emit_stats()
+            self._sleep_interruptible(1.0)
+        self.stats.on_break = False
+        self.stats.break_remaining_sec = 0
+        if not self._stop_event.is_set():
+            self._emit_log("INFO", "Scheduled break finished — resuming bot.")
+
+    def _check_and_wait_for_user_mouse(self, auto_cfg: Dict[str, Any]) -> bool:
+        """Yield control if the user moved the mouse away from the bot's last position."""
+        if self._last_bot_cursor is None:
+            return False
+        cur = get_cursor_pos()
+        moved = math.hypot(cur[0] - self._last_bot_cursor[0], cur[1] - self._last_bot_cursor[1])
+        if moved < 60:
+            return False
+
+        idle_needed = max(2, int(auto_cfg.get("user_idle_resume_sec", 8)))
+        self.stats.user_mouse_paused = True
+        self.stats.screen_state = "Paused (User Mouse)"
+        self._emit_log("INFO", f"User mouse moved ({int(moved)}px) — waiting {idle_needed}s of stillness to resume...")
+        last_pos = cur
+        still_since = time.time()
+
+        while not self._stop_event.is_set():
+            if auto_cfg.get("corner_failsafe", True) and check_corner_failsafe():
+                self._emit_log("WARN", "Failsafe triggered while yielding to user mouse. Stopping bot.")
+                self._stop_event.set()
+                break
+            now_pos = get_cursor_pos()
+            if math.hypot(now_pos[0] - last_pos[0], now_pos[1] - last_pos[1]) > 8:
+                last_pos = now_pos
+                still_since = time.time()
+            waited = time.time() - still_since
+            rem = max(0, int(math.ceil(idle_needed - waited)))
+            self.stats.last_observation = f"User mouse active — resuming in {rem}s of stillness"
+            self._emit_stats()
+            if waited >= idle_needed:
+                break
+            self._sleep_interruptible(0.25)
+
+        self.stats.user_mouse_paused = False
+        self._last_bot_cursor = get_cursor_pos()
+        if not self._stop_event.is_set():
+            self._emit_log("INFO", "Mouse idle — resuming bot.")
+        return True
 
     def _sleep_interruptible(self, seconds: float) -> None:
         end = time.time() + seconds

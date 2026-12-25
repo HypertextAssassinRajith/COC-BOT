@@ -39,7 +39,7 @@ from bot_engine import LOGS_DIR, BotEngine, SessionStats
 from capture import capture_window, find_game_window, zoom_out_village
 from config_store import PROVIDER_PRESETS, load_config, save_config
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 
 ATTACK_STRATEGIES = [
     "50% Loot Maxxing",
@@ -448,6 +448,7 @@ class COCDashboardWindow(QMainWindow):
         self.pages.addWidget(self._wrap_scroll(self._build_attack_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_ai_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_automation_page()))
+        self.pages.addWidget(self._wrap_scroll(self._build_schedule_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_gpg_page()))
         self.pages.addWidget(self._build_logs_page())
         self.pages.addWidget(self._wrap_scroll(self._build_appearance_page()))
@@ -491,6 +492,7 @@ class COCDashboardWindow(QMainWindow):
             "⚔  Attack",
             "✦  AI & API",
             "⚙  Automation",
+            "⏱  Schedule",
             "🎮  Google Play Games",
             "☰  Logs",
             "☀  Appearance",
@@ -654,6 +656,41 @@ class COCDashboardWindow(QMainWindow):
         for col in range(3):
             grid.setColumnStretch(col, 1)
         lay.addLayout(grid)
+
+        # Stars per attack strip (Clash Rekt Bot style)
+        stars_card = self._make_card()
+        st_lay = QVBoxLayout(stars_card)
+        st_lay.setContentsMargins(18, 14, 18, 14)
+        st_lay.setSpacing(10)
+        st_h = QLabel("☆  Stars per attack")
+        st_h.setObjectName("CardTitle")
+        st_lay.addWidget(st_h)
+
+        st_row = QHBoxLayout()
+        st_row.setSpacing(10)
+        self.star_labels: List[QLabel] = []
+        star_specs = [
+            ("☆ 0 STARS", "#A3ABCF"),
+            ("☆ 1 STAR", "#FF3B5C"),
+            ("☆ 2 STARS", "#4CC2FF"),
+            ("☆ 3 STARS", "#FFB938"),
+        ]
+        for s_title, s_col in star_specs:
+            box = self._make_card("SubCard")
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(14, 10, 14, 10)
+            bl.setSpacing(2)
+            t_lbl = QLabel(s_title)
+            t_lbl.setObjectName("StatLabel")
+            t_lbl.setStyleSheet(f"color: {s_col};")
+            bl.addWidget(t_lbl)
+            v_lbl = QLabel("0")
+            v_lbl.setStyleSheet("font-size: 20px; font-weight: 800;")
+            bl.addWidget(v_lbl)
+            self.star_labels.append(v_lbl)
+            st_row.addWidget(box, 1)
+        st_lay.addLayout(st_row)
+        lay.addWidget(stars_card)
 
         # Live AI Vision Card
         vis_card = self._make_card()
@@ -1025,11 +1062,27 @@ class COCDashboardWindow(QMainWindow):
         diff_row.addWidget(self.spn_max_skips)
         tlay.addLayout(diff_row, 3, 3)
 
-        tlay.addWidget(QLabel("Custom AI Strategy Instructions"), 4, 0, 1, 4)
+        tlay.addWidget(QLabel("Input Cost ($ / 1M tok)"), 4, 0)
+        self.spn_in_cost = QDoubleSpinBox()
+        self.spn_in_cost.setRange(0.0, 100.0)
+        self.spn_in_cost.setDecimals(3)
+        self.spn_in_cost.setSingleStep(0.05)
+        self._lockable_widgets.append(self.spn_in_cost)
+        tlay.addWidget(self.spn_in_cost, 4, 1)
+
+        tlay.addWidget(QLabel("Output Cost ($ / 1M tok)"), 4, 2)
+        self.spn_out_cost = QDoubleSpinBox()
+        self.spn_out_cost.setRange(0.0, 200.0)
+        self.spn_out_cost.setDecimals(3)
+        self.spn_out_cost.setSingleStep(0.10)
+        self._lockable_widgets.append(self.spn_out_cost)
+        tlay.addWidget(self.spn_out_cost, 4, 3)
+
+        tlay.addWidget(QLabel("Custom AI Strategy Instructions"), 5, 0, 1, 4)
         self.txt_prompt = QPlainTextEdit()
         self.txt_prompt.setMinimumHeight(96)
         self._lockable_widgets.append(self.txt_prompt)
-        tlay.addWidget(self.txt_prompt, 5, 0, 1, 4)
+        tlay.addWidget(self.txt_prompt, 6, 0, 1, 4)
 
         lay.addWidget(tune)
         lay.addStretch(1)
@@ -1063,6 +1116,8 @@ class COCDashboardWindow(QMainWindow):
             ("builder_base", "Builder Base", "Switch to Builder Base to collect resources or battle."),
             ("clan_donations", "Clan requests & donations", "Open clan chat to donate or request troops."),
             ("auto_zoom_out", "Auto zoom-out on start", "Scroll mouse wheel out at startup so the full village is visible."),
+            ("human_mouse", "Human-like curved mouse movement", "Use smooth Bezier arcs and subtle pixel jitter instead of instant cursor jumps."),
+            ("pause_on_user_mouse", "Pause on user mouse move", "Automatically yield control when you move your mouse until idle."),
             ("focus_before_click", "Focus window before clicking", "Bring Google Play Games window to foreground before mouse input."),
             ("corner_failsafe", "Top-left corner failsafe", "Immediately stop the bot if you move your mouse to (0, 0)."),
         ]
@@ -1103,12 +1158,110 @@ class COCDashboardWindow(QMainWindow):
         self._lockable_widgets.append(self.spn_stuck_repeats)
         llay.addWidget(self.spn_stuck_repeats, 1, 3)
 
+        llay.addWidget(QLabel("Click Jitter (px)"), 2, 0)
+        self.spn_jitter_px = QSpinBox()
+        self.spn_jitter_px.setRange(0, 15)
+        self._lockable_widgets.append(self.spn_jitter_px)
+        llay.addWidget(self.spn_jitter_px, 2, 1)
+
+        llay.addWidget(QLabel("User Mouse Idle Resume (s)"), 2, 2)
+        self.spn_user_idle = QSpinBox()
+        self.spn_user_idle.setRange(2, 60)
+        self._lockable_widgets.append(self.spn_user_idle)
+        llay.addWidget(self.spn_user_idle, 2, 3)
+
         save_btn = QPushButton("Save Automation Settings")
         save_btn.setObjectName("PrimaryBtn")
         save_btn.clicked.connect(self._save_from_ui)
-        llay.addWidget(save_btn, 2, 0, 1, 2)
+        llay.addWidget(save_btn, 3, 0, 1, 2)
 
         lay.addWidget(limits)
+        lay.addStretch(1)
+        return page
+
+    def _build_schedule_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(28, 22, 28, 28)
+        lay.setSpacing(16)
+
+        title = QLabel("BREAK SCHEDULER")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+        sub = QLabel("Take human-like periodic breaks, restrict active hours, or auto-stop after a session duration.")
+        sub.setObjectName("PageSubtitle")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        bcard = self._make_card()
+        blay = QGridLayout(bcard)
+        blay.setContentsMargins(20, 18, 20, 18)
+        blay.setSpacing(12)
+        blay.setColumnStretch(1, 1)
+        blay.setColumnStretch(3, 1)
+
+        blay.addWidget(QLabel("Enable Periodic Breaks"), 0, 0)
+        self.sw_breaks_enabled = ToggleSwitch(False, self.theme_key)
+        self._switches.append(self.sw_breaks_enabled)
+        self._lockable_widgets.append(self.sw_breaks_enabled)
+        blay.addWidget(self.sw_breaks_enabled, 0, 1, Qt.AlignmentFlag.AlignLeft)
+
+        blay.addWidget(QLabel("Random Break Jitter (%)"), 0, 2)
+        self.spn_break_jitter = QSpinBox()
+        self.spn_break_jitter.setRange(0, 50)
+        self._lockable_widgets.append(self.spn_break_jitter)
+        blay.addWidget(self.spn_break_jitter, 0, 3)
+
+        blay.addWidget(QLabel("Play Duration (minutes)"), 1, 0)
+        self.spn_work_min = QSpinBox()
+        self.spn_work_min.setRange(5, 360)
+        self._lockable_widgets.append(self.spn_work_min)
+        blay.addWidget(self.spn_work_min, 1, 1)
+
+        blay.addWidget(QLabel("Break Duration (minutes)"), 1, 2)
+        self.spn_break_min = QSpinBox()
+        self.spn_break_min.setRange(1, 120)
+        self._lockable_widgets.append(self.spn_break_min)
+        blay.addWidget(self.spn_break_min, 1, 3)
+        lay.addWidget(bcard)
+
+        hcard = self._make_card()
+        hlay = QGridLayout(hcard)
+        hlay.setContentsMargins(20, 18, 20, 18)
+        hlay.setSpacing(12)
+        hlay.setColumnStretch(1, 1)
+        hlay.setColumnStretch(3, 1)
+
+        hlay.addWidget(QLabel("Restrict Active Hours"), 0, 0)
+        self.sw_active_hours = ToggleSwitch(False, self.theme_key)
+        self._switches.append(self.sw_active_hours)
+        self._lockable_widgets.append(self.sw_active_hours)
+        hlay.addWidget(self.sw_active_hours, 0, 1, Qt.AlignmentFlag.AlignLeft)
+
+        hlay.addWidget(QLabel("Auto-Stop After (min, 0=off)"), 0, 2)
+        self.spn_stop_after = QSpinBox()
+        self.spn_stop_after.setRange(0, 1440)
+        self._lockable_widgets.append(self.spn_stop_after)
+        hlay.addWidget(self.spn_stop_after, 0, 3)
+
+        hlay.addWidget(QLabel("Active Start Hour (0–23)"), 1, 0)
+        self.spn_start_hour = QSpinBox()
+        self.spn_start_hour.setRange(0, 23)
+        self._lockable_widgets.append(self.spn_start_hour)
+        hlay.addWidget(self.spn_start_hour, 1, 1)
+
+        hlay.addWidget(QLabel("Active End Hour (0–23)"), 1, 2)
+        self.spn_end_hour = QSpinBox()
+        self.spn_end_hour.setRange(0, 23)
+        self._lockable_widgets.append(self.spn_end_hour)
+        hlay.addWidget(self.spn_end_hour, 1, 3)
+
+        save_sched = QPushButton("Save Schedule Settings")
+        save_sched.setObjectName("PrimaryBtn")
+        save_sched.clicked.connect(self._save_from_ui)
+        hlay.addWidget(save_sched, 2, 0, 1, 2)
+
+        lay.addWidget(hcard)
         lay.addStretch(1)
         return page
 
@@ -1283,6 +1436,7 @@ class COCDashboardWindow(QMainWindow):
         ai = self.cfg.get("ai", {})
         atk = self.cfg.get("attack", {})
         rec = self.cfg.get("recovery", {})
+        sched = self.cfg.get("schedule", {})
         auto = self.cfg.get("automation", {})
 
         provider = ai.get("provider", "OpenAI")
@@ -1305,6 +1459,8 @@ class COCDashboardWindow(QMainWindow):
         self.sw_frame_diff.setChecked(bool(ai.get("skip_unchanged_frames", True)))
         self.spn_diff_thresh.setValue(float(ai.get("frame_diff_threshold", 1.5)))
         self.spn_max_skips.setValue(int(ai.get("max_skipped_cycles", 5)))
+        self.spn_in_cost.setValue(float(ai.get("input_cost_per_1m", 0.15)))
+        self.spn_out_cost.setValue(float(ai.get("output_cost_per_1m", 0.60)))
         self.txt_prompt.setPlainText(ai.get("custom_instructions", ""))
 
         # Attack settings
@@ -1325,10 +1481,22 @@ class COCDashboardWindow(QMainWindow):
         self.sw_stuck_recovery.setChecked(bool(rec.get("stuck_detection", True)))
         self.spn_stuck_repeats.setValue(int(rec.get("stuck_max_repeats", 3)))
 
+        # Schedule settings
+        self.sw_breaks_enabled.setChecked(bool(sched.get("breaks_enabled", False)))
+        self.spn_work_min.setValue(int(sched.get("work_minutes", 45)))
+        self.spn_break_min.setValue(int(sched.get("break_minutes", 10)))
+        self.spn_break_jitter.setValue(int(sched.get("break_jitter_pct", 15)))
+        self.sw_active_hours.setChecked(bool(sched.get("active_hours_enabled", False)))
+        self.spn_start_hour.setValue(int(sched.get("active_start_hour", 8)))
+        self.spn_end_hour.setValue(int(sched.get("active_end_hour", 23)))
+        self.spn_stop_after.setValue(int(sched.get("stop_after_minutes", 0)))
+
         self.inp_window_title.setText(self.cfg.get("window_title", "Clash of Clans"))
         self.inp_village_name.setText(self.cfg.get("village_name", "-DEAN-"))
         self.spn_action_delay.setValue(float(auto.get("action_delay_sec", 0.35)))
         self.spn_max_actions.setValue(int(auto.get("max_actions_per_session", 0)))
+        self.spn_jitter_px.setValue(int(auto.get("click_jitter_px", 4)))
+        self.spn_user_idle.setValue(int(auto.get("user_idle_resume_sec", 8)))
 
         for key, switches in self._switch_pairs.items():
             val = bool(auto.get(key, False))
@@ -1358,6 +1526,8 @@ class COCDashboardWindow(QMainWindow):
         ai["skip_unchanged_frames"] = bool(self.sw_frame_diff.isChecked())
         ai["frame_diff_threshold"] = float(self.spn_diff_thresh.value())
         ai["max_skipped_cycles"] = int(self.spn_max_skips.value())
+        ai["input_cost_per_1m"] = float(self.spn_in_cost.value())
+        ai["output_cost_per_1m"] = float(self.spn_out_cost.value())
         ai["custom_instructions"] = self.txt_prompt.toPlainText().strip()
 
         atk = self.cfg.setdefault("attack", {})
@@ -1376,12 +1546,24 @@ class COCDashboardWindow(QMainWindow):
         rec["stuck_detection"] = bool(self.sw_stuck_recovery.isChecked())
         rec["stuck_max_repeats"] = int(self.spn_stuck_repeats.value())
 
+        sched = self.cfg.setdefault("schedule", {})
+        sched["breaks_enabled"] = bool(self.sw_breaks_enabled.isChecked())
+        sched["work_minutes"] = int(self.spn_work_min.value())
+        sched["break_minutes"] = int(self.spn_break_min.value())
+        sched["break_jitter_pct"] = int(self.spn_break_jitter.value())
+        sched["active_hours_enabled"] = bool(self.sw_active_hours.isChecked())
+        sched["active_start_hour"] = int(self.spn_start_hour.value())
+        sched["active_end_hour"] = int(self.spn_end_hour.value())
+        sched["stop_after_minutes"] = int(self.spn_stop_after.value())
+
         auto = self.cfg.setdefault("automation", {})
         for key, switches in self._switch_pairs.items():
             if switches:
                 auto[key] = bool(switches[0].isChecked())
         auto["action_delay_sec"] = float(self.spn_action_delay.value())
         auto["max_actions_per_session"] = int(self.spn_max_actions.value())
+        auto["click_jitter_px"] = int(self.spn_jitter_px.value())
+        auto["user_idle_resume_sec"] = int(self.spn_user_idle.value())
 
         self.sidebar_target.setText(f"Google Play Games · {self.cfg['window_title']}")
         return self.cfg
@@ -1408,8 +1590,10 @@ class COCDashboardWindow(QMainWindow):
     def _on_provider_changed(self, name: str) -> None:
         preset = PROVIDER_PRESETS.get(name)
         if preset and name != "Custom":
-            self.inp_base_url.setText(preset["base_url"])
-            self.inp_model.setText(preset["model"])
+            self.inp_base_url.setText(str(preset["base_url"]))
+            self.inp_model.setText(str(preset["model"]))
+            self.spn_in_cost.setValue(float(preset.get("input_cost_per_1m", 0.0)))
+            self.spn_out_cost.setValue(float(preset.get("output_cost_per_1m", 0.0)))
 
     def _toggle_key_visibility(self) -> None:
         if self.inp_api_key.echoMode() == QLineEdit.EchoMode.Password:
@@ -1581,17 +1765,54 @@ class COCDashboardWindow(QMainWindow):
 
     def _on_stats(self, st: SessionStats) -> None:
         self._last_stats = st
+        elapsed_hr = max(1.0 / 3600.0, (time.time() - st.started_at) / 3600.0) if st.started_at > 0 else 1.0
+
         self.val_cycles.setText(f"{st.cycles:,}")
-        self.sub_cycles.setText(f"{st.last_latency_ms} ms · {st.calls_saved} saved · {st.total_tokens:,} tok")
+        cost_txt = f"${st.estimated_cost_usd:.4f}" if st.estimated_cost_usd > 0 else "$0.00"
+        self.sub_cycles.setText(f"{cost_txt} · {st.last_latency_ms}ms · {st.calls_saved} saved")
+
         self.val_actions.setText(f"{st.actions_executed:,}")
         self.sub_actions.setText(
             f"{st.actions_simulated} dry-run · {st.recoveries} recov · {st.errors} err"
         )
+
         self.val_gold.setText(_fmt_int(st.gold))
+        if st.gold_gained > 0:
+            self.sub_gold.setText(f"+{st.gold_gained:,} ({int(st.gold_gained / elapsed_hr):,} / hour)")
+        else:
+            self.sub_gold.setText("AI vision read")
+
         self.val_elixir.setText(_fmt_int(st.elixir))
+        if st.elixir_gained > 0:
+            self.sub_elixir.setText(f"+{st.elixir_gained:,} ({int(st.elixir_gained / elapsed_hr):,} / hour)")
+        else:
+            self.sub_elixir.setText("AI vision read")
+
         self.val_dark.setText(_fmt_int(st.dark_elixir))
+        if st.dark_elixir_gained > 0:
+            de_part = f"+{st.dark_elixir_gained:,} ({int(st.dark_elixir_gained / elapsed_hr):,}/hr)"
+        else:
+            de_part = f"Builders: {st.builders_free if st.builders_free is not None else '—'}"
         atk_txt = f" · Atk:{st.attacks_started} Skip:{st.bases_skipped}" if (st.attacks_started or st.bases_skipped) else ""
-        self.sub_dark.setText(f"Builders free: {st.builders_free if st.builders_free is not None else '—'}{atk_txt}")
+        self.sub_dark.setText(f"{de_part}{atk_txt}")
+
+        # Stars per attack strip
+        star_vals = (st.stars_0, st.stars_1, st.stars_2, st.stars_3)
+        for lbl, val in zip(self.star_labels, star_vals):
+            lbl.setText(f"{val:,}")
+
+        # Runtime subtext (break timer)
+        if st.on_break and st.break_remaining_sec > 0:
+            bm, bs = divmod(st.break_remaining_sec, 60)
+            self.sub_runtime.setText(f"Break: {bm:02d}:{bs:02d} left")
+        elif st.next_break_in_sec > 0:
+            nm, ns = divmod(st.next_break_in_sec, 60)
+            self.sub_runtime.setText(f"Next break in {nm:02d}:{ns:02d}")
+        elif st.user_mouse_paused:
+            self.sub_runtime.setText("Yielding to user mouse")
+        else:
+            self.sub_runtime.setText("Session uptime")
+
         self.lbl_screen_state.setText(f"Screen: {st.screen_state}")
         enemy_part = f" · Enemy: {st.last_enemy_loot}" if st.last_enemy_loot else ""
         self.lbl_village_state.setText(

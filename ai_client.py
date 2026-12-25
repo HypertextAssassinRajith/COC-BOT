@@ -48,6 +48,8 @@ class AIDecision:
     actions: List[BotAction] = field(default_factory=lambda: [BotAction()])
     raw_text: str = ""
     latency_ms: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
     tokens_used: int = 0
 
     @property
@@ -489,11 +491,18 @@ class OpenAIVisionClient:
         latency_ms = int((time.perf_counter() - t0) * 1000)
 
         raw_text = (resp.choices[0].message.content or "").strip()
+        prompt_tok = 0
+        comp_tok = 0
         tokens = 0
-        if getattr(resp, "usage", None) and getattr(resp.usage, "total_tokens", None):
-            tokens = int(resp.usage.total_tokens)
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            prompt_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+            comp_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+            tokens = int(getattr(usage, "total_tokens", 0) or (prompt_tok + comp_tok))
 
         decision = parse_decision_json(raw_text, max_batch=max_batch)
         decision.latency_ms = latency_ms
+        decision.prompt_tokens = prompt_tok
+        decision.completion_tokens = comp_tok
         decision.tokens_used = tokens
         return decision
