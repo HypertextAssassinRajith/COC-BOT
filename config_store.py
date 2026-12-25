@@ -64,11 +64,32 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "coordinate_grid": True,
         "grid_divisions": 10,
         "max_batch_actions": 8,
+        "skip_unchanged_frames": True,
+        "frame_diff_threshold": 1.5,
+        "max_skipped_cycles": 5,
         "custom_instructions": (
             "Prioritize collecting full gold mines, elixir collectors, dark elixir drills, "
             "and loot carts first. Dismiss harmless popups or reload screens safely. "
             "In battles or repetitive collection, batch multiple actions in one response."
         ),
+    },
+    "attack": {
+        "strategy": "50% Loot Maxxing",
+        "min_gold": 300000,
+        "min_elixir": 300000,
+        "min_dark_elixir": 2000,
+        "loot_match_mode": "either",
+        "prefer_dead_bases": True,
+        "end_battle_early": True,
+        "end_battle_min_percent": 50,
+        "use_hero_abilities": True,
+        "max_next_skips": 25,
+    },
+    "recovery": {
+        "stuck_detection": True,
+        "stuck_max_repeats": 3,
+        "auto_esc_on_stuck": True,
+        "auto_zoom_on_stuck": True,
     },
     "automation": {
         "dry_run": True,

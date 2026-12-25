@@ -35,8 +35,12 @@ class SessionStats:
     paused: bool = False
     started_at: float = 0.0
     cycles: int = 0
+    calls_saved: int = 0
     actions_executed: int = 0
     actions_simulated: int = 0
+    recoveries: int = 0
+    bases_skipped: int = 0
+    attacks_started: int = 0
     errors: int = 0
     total_tokens: int = 0
     last_latency_ms: int = 0
@@ -46,11 +50,35 @@ class SessionStats:
     elixir: Optional[int] = None
     dark_elixir: Optional[int] = None
     builders_free: Optional[int] = None
+    last_enemy_loot: str = ""
     last_observation: str = "Waiting to start..."
     last_action_text: str = "-"
     capture_method: str = "-"
     window_status: str = "Not checked"
     recent_history: List[str] = field(default_factory=list)
+
+
+def frame_fingerprint(frame_bgr: np.ndarray) -> np.ndarray:
+    """Create a tiny 160x90 grayscale float32 thumbnail for fast frame-diff checks."""
+    small = cv2.resize(frame_bgr, (160, 90), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    return gray.astype(np.float32)
+
+
+def compute_frame_diff(fp_a: Optional[np.ndarray], fp_b: Optional[np.ndarray]) -> float:
+    """Return mean absolute pixel difference (0..255) between two fingerprints."""
+    if fp_a is None or fp_b is None or fp_a.shape != fp_b.shape:
+        return 255.0
+    return float(np.mean(np.abs(fp_a - fp_b)))
+
+
+def _action_signature(act: BotAction) -> Optional[tuple]:
+    """Coarse signature for detecting repeated stuck clicks/actions."""
+    if act.type in ("wait", "none", ""):
+        return None
+    if act.x_norm is not None and act.y_norm is not None:
+        return (act.type, round(act.x_norm / 0.03), round(act.y_norm / 0.03))
+    return (act.type, act.key, act.delta)
 
 
 def _draw_step_badge(img: np.ndarray, x: int, y: int, text: str, bg=(92, 59, 255)) -> None:
@@ -285,6 +313,13 @@ class BotEngine:
         )
 
         did_startup_zoom = False
+        last_fp: Optional[np.ndarray] = None
+        last_was_idle_wait = False
+        consecutive_skips = 0
+        last_sig: Optional[tuple] = None
+        stuck_repeat_count = 0
+        consecutive_next_skips = 0
+        was_in_battle = False
 
         try:
             while not self._stop_event.is_set():
@@ -295,6 +330,8 @@ class BotEngine:
                 cfg = self._get_config()
                 auto_cfg = cfg.get("automation", {})
                 ai_cfg = cfg.get("ai", {})
+                atk_cfg = cfg.get("attack", {})
+                rec_cfg = cfg.get("recovery", {})
                 window_title = cfg.get("window_title", "Clash of Clans")
                 interval = max(1.0, float(ai_cfg.get("cycle_interval_sec", 4.0)))
                 max_actions = int(auto_cfg.get("max_actions_per_session", 0))
@@ -336,6 +373,40 @@ class BotEngine:
                 self.stats.capture_method = status_msg
                 self.stats.window_status = f"{win_info.title} ({win_info.width}x{win_info.height})"
 
+                # Token-saving frame diff check
+                cur_fp = frame_fingerprint(frame)
+                diff_score = compute_frame_diff(last_fp, cur_fp)
+                skip_enabled = bool(ai_cfg.get("skip_unchanged_frames", True))
+                diff_thresh = float(ai_cfg.get("frame_diff_threshold", 1.5))
+                max_skips = max(1, int(ai_cfg.get("max_skipped_cycles", 5)))
+
+                if (
+                    skip_enabled
+                    and last_fp is not None
+                    and last_was_idle_wait
+                    and diff_score < diff_thresh
+                    and consecutive_skips < max_skips
+                ):
+                    consecutive_skips += 1
+                    self.stats.calls_saved += 1
+                    self.stats.last_observation = (
+                        f"Screen unchanged (diff {diff_score:.2f} < {diff_thresh:.1f}) — "
+                        f"saved API call ({consecutive_skips}/{max_skips})"
+                    )
+                    if consecutive_skips == 1 or consecutive_skips == max_skips:
+                        self._emit_log(
+                            "INFO",
+                            f"Token saver: frame unchanged (diff={diff_score:.2f}), skipped AI call "
+                            f"({consecutive_skips}/{max_skips}). Total saved: {self.stats.calls_saved}",
+                        )
+                    self._emit_stats()
+                    self._sleep_interruptible(interval)
+                    continue
+
+                consecutive_skips = 0
+                prev_diff_for_stuck = diff_score
+                last_fp = cur_fp
+
                 try:
                     decision = client.analyze_screen(frame, cfg, self.stats.recent_history)
                 except Exception as exc:
@@ -360,7 +431,40 @@ class BotEngine:
                     self.stats.dark_elixir = decision.dark_elixir
                 if decision.builders_free is not None:
                     self.stats.builders_free = decision.builders_free
+                if (
+                    decision.enemy_gold is not None
+                    or decision.enemy_elixir is not None
+                    or decision.enemy_dark_elixir is not None
+                ):
+                    eg = f"{decision.enemy_gold:,}" if decision.enemy_gold is not None else "—"
+                    ee = f"{decision.enemy_elixir:,}" if decision.enemy_elixir is not None else "—"
+                    ed = f"{decision.enemy_dark_elixir:,}" if decision.enemy_dark_elixir is not None else "—"
+                    self.stats.last_enemy_loot = f"G:{eg} E:{ee} DE:{ed}"
                 self.stats.last_observation = decision.observation or "-"
+
+                # Track battle / Next-base skip telemetry
+                if decision.screen == "battle":
+                    if not was_in_battle:
+                        self.stats.attacks_started += 1
+                        was_in_battle = True
+                    consecutive_next_skips = 0
+                else:
+                    was_in_battle = False
+
+                first_act = decision.action
+                if decision.screen == "attack_search" and "next" in (first_act.reason or "").lower():
+                    self.stats.bases_skipped += 1
+                    consecutive_next_skips += 1
+                    max_next = max(1, int(atk_cfg.get("max_next_skips", 25)))
+                    if consecutive_next_skips >= max_next:
+                        self._emit_log(
+                            "WARN",
+                            f"Reached max Next skips ({max_next}). Advising AI to return home.",
+                        )
+                        self.stats.recent_history.append(
+                            f"[LIMIT] Skipped {consecutive_next_skips} bases in a row — click End Battle / Return Home now."
+                        )
+                        consecutive_next_skips = 0
 
                 annotated = annotate_preview(
                     frame,
@@ -379,6 +483,37 @@ class BotEngine:
                     f"Screen={decision.screen} | {decision.observation} | "
                     f"Batch({len(decision.actions)}): {batch_summary} [{decision.latency_ms} ms]",
                 )
+
+                # Stuck-loop watchdog: detect repeating the exact same action on an unchanged screen
+                cur_sig = _action_signature(first_act)
+                if rec_cfg.get("stuck_detection", True) and cur_sig is not None:
+                    if cur_sig == last_sig and prev_diff_for_stuck < max(3.0, diff_thresh * 2.0):
+                        stuck_repeat_count += 1
+                    else:
+                        last_sig = cur_sig
+                        stuck_repeat_count = 1
+
+                    stuck_limit = max(2, int(rec_cfg.get("stuck_max_repeats", 3)))
+                    if stuck_repeat_count >= stuck_limit:
+                        self.stats.recoveries += 1
+                        self._emit_log(
+                            "WARN",
+                            f"Stuck-loop detected ({stuck_repeat_count} identical '{first_act.type}' actions "
+                            f"with minimal screen change). Running recovery...",
+                        )
+                        self._run_stuck_recovery(win_info, first_act, auto_cfg, rec_cfg)
+                        stuck_repeat_count = 0
+                        last_sig = None
+                        last_was_idle_wait = False
+                        self._emit_stats()
+                        self._sleep_interruptible(interval)
+                        continue
+                else:
+                    last_sig = None
+                    stuck_repeat_count = 0
+
+                all_wait = all(a.type in ("wait", "none", "") for a in decision.actions)
+                last_was_idle_wait = all_wait
 
                 aborted = self._handle_batch(win_info, decision, auto_cfg)
                 self._emit_stats()
@@ -575,6 +710,40 @@ class BotEngine:
                 self.stats.recent_history = self.stats.recent_history[-20:]
 
         return f"{prefix} {executed_label}".strip() if executed_label else ""
+
+    def _run_stuck_recovery(
+        self,
+        win_info,
+        stuck_act: BotAction,
+        auto_cfg: Dict[str, Any],
+        rec_cfg: Dict[str, Any],
+    ) -> None:
+        """Break out of repeated ineffective clicks via ESC, zoom-out, and an AI history warning."""
+        dry_run = bool(auto_cfg.get("dry_run", True))
+        focus = bool(auto_cfg.get("focus_before_click", True))
+        steps_done: List[str] = []
+
+        if not dry_run:
+            if rec_cfg.get("auto_esc_on_stuck", True):
+                press_key(win_info, "esc", focus=focus)
+                steps_done.append("pressed ESC")
+                self._sleep_interruptible(0.35)
+            if rec_cfg.get("auto_zoom_on_stuck", True):
+                zoom_out_village(win_info, notches=8, focus=focus)
+                steps_done.append("zoomed out")
+                self._sleep_interruptible(0.35)
+        else:
+            steps_done.append("dry-run recovery hint")
+
+        summary = ", ".join(steps_done) if steps_done else "history hint"
+        self.stats.last_action_text = f"Recovery #{self.stats.recoveries}: {summary}"
+        self._emit_log("ACTION", f"Recovery #{self.stats.recoveries} completed ({summary}).")
+        self.stats.recent_history.append(
+            f"[STUCK RECOVERY] Previous '{stuck_act.type}' at ({stuck_act.x_norm}, {stuck_act.y_norm}) "
+            f"had no effect ({stuck_act.reason}). Do NOT repeat that spot — try a different target, dismiss overlay, or wait."
+        )
+        if len(self.stats.recent_history) > 20:
+            self.stats.recent_history = self.stats.recent_history[-20:]
 
     def _sleep_interruptible(self, seconds: float) -> None:
         end = time.time() + seconds

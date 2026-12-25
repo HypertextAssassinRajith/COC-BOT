@@ -39,6 +39,11 @@ class AIDecision:
     elixir: Optional[int] = None
     dark_elixir: Optional[int] = None
     builders_free: Optional[int] = None
+    enemy_gold: Optional[int] = None
+    enemy_elixir: Optional[int] = None
+    enemy_dark_elixir: Optional[int] = None
+    battle_percent: Optional[int] = None
+    battle_stars: Optional[int] = None
     observation: str = ""
     actions: List[BotAction] = field(default_factory=lambda: [BotAction()])
     raw_text: str = ""
@@ -190,6 +195,26 @@ def build_system_prompt(cfg: Dict[str, Any]) -> str:
         else "All coordinates must be normalized floats between 0.0 and 1.0 (0,0 = top-left, 1,1 = bottom-right)."
     )
 
+    atk = cfg.get("attack", {})
+    attack_block = ""
+    if auto.get("auto_attack", False):
+        mode = atk.get("loot_match_mode", "either")
+        mode_desc = {
+            "all": "ALL non-zero thresholds must be met",
+            "either": "ANY non-zero threshold met (or Gold + Elixir >= sum of min_gold + min_elixir)",
+            "combined": "Enemy Gold + Elixir >= min_gold + min_elixir",
+        }.get(mode, "ANY non-zero threshold met")
+        attack_block = f"""
+ATTACK & LOOT RULES (auto_attack is ON):
+- Strategy: {atk.get('strategy', '50% Loot Maxxing')}
+- Minimum enemy loot: Gold >= {int(atk.get('min_gold', 300000)):,}, Elixir >= {int(atk.get('min_elixir', 300000)):,}, Dark Elixir >= {int(atk.get('min_dark_elixir', 2000)):,}
+- Match rule: {mode_desc}
+- Prefer dead bases (full outer collectors, unlit defenses): {'YES' if atk.get('prefer_dead_bases', True) else 'NO'}
+- On 'attack_search' screen: read enemy available loot into enemy_loot. If it does NOT meet the threshold, click 'Next' with reason 'Next base: loot below threshold'. If it DOES meet the threshold, attack using batched deploy_line/hold/click actions.
+- End battle early: {'YES — click End Battle -> Okay once damage >= ' + str(int(atk.get('end_battle_min_percent', 50))) + '% (1 star) or loot stops increasing' if atk.get('end_battle_early', True) else 'NO — let battle run to completion'}
+- Hero abilities: {'Activate hero abilities during battle when helpful' if atk.get('use_hero_abilities', True) else 'Do not manually trigger hero abilities'}
+"""
+
     return f"""You are an expert Clash of Clans vision automation agent running on Google Play Games on PC.
 Analyze the provided game screenshot and return an ordered batch of 1 to {max_batch} actions to execute now.
 
@@ -202,7 +227,7 @@ ALLOWED behaviors:
 
 DISALLOWED behaviors (strictly forbidden):
 {forbidden_block}
-
+{attack_block}
 SUPPORTED ACTION TYPES:
 - "click": left click at (x_norm, y_norm). Optional "count" (1-20) for rapid taps on the same spot.
 - "hold": press and hold at (x_norm, y_norm) for "duration_sec" (0.2-3.0) to spam-deploy troops at one point.
@@ -232,6 +257,15 @@ Respond ONLY with a single valid JSON object (no markdown fences, no commentary)
     "elixir": integer_or_null,
     "dark_elixir": integer_or_null,
     "builders_free": integer_or_null
+  }},
+  "enemy_loot": {{
+    "gold": integer_or_null,
+    "elixir": integer_or_null,
+    "dark_elixir": integer_or_null
+  }},
+  "battle": {{
+    "percent": integer_0_to_100_or_null,
+    "stars": integer_0_to_3_or_null
   }},
   "observation": "concise 1-sentence description of what is on screen",
   "actions": [
@@ -337,6 +371,8 @@ def parse_decision_json(raw_text: str, max_batch: int = 8) -> AIDecision:
     """Parse raw model JSON output into a typed AIDecision (supports both actions[] and legacy action)."""
     data = _extract_json_object(raw_text)
     res = data.get("resources") if isinstance(data.get("resources"), dict) else {}
+    enemy = data.get("enemy_loot") if isinstance(data.get("enemy_loot"), dict) else {}
+    battle = data.get("battle") if isinstance(data.get("battle"), dict) else {}
 
     parsed_actions: List[BotAction] = []
     raw_actions = data.get("actions")
@@ -357,6 +393,11 @@ def parse_decision_json(raw_text: str, max_batch: int = 8) -> AIDecision:
         elixir=_to_int_or_none(res.get("elixir")),
         dark_elixir=_to_int_or_none(res.get("dark_elixir")),
         builders_free=_to_int_or_none(res.get("builders_free")),
+        enemy_gold=_to_int_or_none(enemy.get("gold")),
+        enemy_elixir=_to_int_or_none(enemy.get("elixir")),
+        enemy_dark_elixir=_to_int_or_none(enemy.get("dark_elixir")),
+        battle_percent=_to_int_or_none(battle.get("percent")),
+        battle_stars=_to_int_or_none(battle.get("stars")),
         observation=str(data.get("observation", "") or "").strip(),
         actions=parsed_actions,
         raw_text=raw_text,

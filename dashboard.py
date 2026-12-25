@@ -39,7 +39,21 @@ from bot_engine import LOGS_DIR, BotEngine, SessionStats
 from capture import capture_window, find_game_window, zoom_out_village
 from config_store import PROVIDER_PRESETS, load_config, save_config
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
+
+ATTACK_STRATEGIES = [
+    "50% Loot Maxxing",
+    "Balanced Farming",
+    "Sneaky Goblins / Collectors",
+    "Air Spam (Dragons / E-Drags)",
+    "Custom",
+]
+
+LOOT_MATCH_MODES = [
+    ("Any threshold (or combined G+E)", "either"),
+    ("All non-zero thresholds", "all"),
+    ("Combined Gold + Elixir", "combined"),
+]
 
 SCHEMES: Dict[str, Dict[str, str]] = {
     "night": {
@@ -431,6 +445,7 @@ class COCDashboardWindow(QMainWindow):
 
         self.pages = QStackedWidget()
         self.pages.addWidget(self._wrap_scroll(self._build_dashboard_page()))
+        self.pages.addWidget(self._wrap_scroll(self._build_attack_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_ai_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_automation_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_gpg_page()))
@@ -473,6 +488,7 @@ class COCDashboardWindow(QMainWindow):
         # Navigation buttons
         nav_items = [
             "⊞  Dashboard",
+            "⚔  Attack",
             "✦  AI & API",
             "⚙  Automation",
             "🎮  Google Play Games",
@@ -732,6 +748,139 @@ class COCDashboardWindow(QMainWindow):
         lay.addStretch(1)
         return page
 
+    def _build_attack_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(28, 22, 28, 28)
+        lay.setSpacing(16)
+
+        title = QLabel("ATTACK & LOOT THRESHOLDS")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+        sub = QLabel("Configure farming strategy, minimum enemy loot before attacking, and early battle-end rules.")
+        sub.setObjectName("PageSubtitle")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        # Strategy & loot card
+        card = self._make_card()
+        clay = QGridLayout(card)
+        clay.setContentsMargins(20, 18, 20, 18)
+        clay.setHorizontalSpacing(14)
+        clay.setVerticalSpacing(12)
+        clay.setColumnStretch(1, 1)
+        clay.setColumnStretch(3, 1)
+
+        clay.addWidget(QLabel("Attack Strategy"), 0, 0)
+        self.cmb_strategy = QComboBox()
+        self.cmb_strategy.addItems(ATTACK_STRATEGIES)
+        self._lockable_widgets.append(self.cmb_strategy)
+        clay.addWidget(self.cmb_strategy, 0, 1)
+
+        clay.addWidget(QLabel("Loot Match Mode"), 0, 2)
+        self.cmb_loot_mode = QComboBox()
+        for label, _code in LOOT_MATCH_MODES:
+            self.cmb_loot_mode.addItem(label, _code)
+        self._lockable_widgets.append(self.cmb_loot_mode)
+        clay.addWidget(self.cmb_loot_mode, 0, 3)
+
+        clay.addWidget(QLabel("Min Gold (0 = ignore)"), 1, 0)
+        self.spn_min_gold = QSpinBox()
+        self.spn_min_gold.setRange(0, 5000000)
+        self.spn_min_gold.setSingleStep(50000)
+        self._lockable_widgets.append(self.spn_min_gold)
+        clay.addWidget(self.spn_min_gold, 1, 1)
+
+        clay.addWidget(QLabel("Min Elixir (0 = ignore)"), 1, 2)
+        self.spn_min_elixir = QSpinBox()
+        self.spn_min_elixir.setRange(0, 5000000)
+        self.spn_min_elixir.setSingleStep(50000)
+        self._lockable_widgets.append(self.spn_min_elixir)
+        clay.addWidget(self.spn_min_elixir, 1, 3)
+
+        clay.addWidget(QLabel("Min Dark Elixir (0 = ignore)"), 2, 0)
+        self.spn_min_de = QSpinBox()
+        self.spn_min_de.setRange(0, 50000)
+        self.spn_min_de.setSingleStep(500)
+        self._lockable_widgets.append(self.spn_min_de)
+        clay.addWidget(self.spn_min_de, 2, 1)
+
+        clay.addWidget(QLabel("Max Next Skips"), 2, 2)
+        self.spn_max_next = QSpinBox()
+        self.spn_max_next.setRange(1, 200)
+        self._lockable_widgets.append(self.spn_max_next)
+        clay.addWidget(self.spn_max_next, 2, 3)
+
+        clay.addWidget(QLabel("Early End Min Damage %"), 3, 0)
+        self.spn_end_pct = QSpinBox()
+        self.spn_end_pct.setRange(10, 100)
+        self.spn_end_pct.setSingleStep(5)
+        self._lockable_widgets.append(self.spn_end_pct)
+        clay.addWidget(self.spn_end_pct, 3, 1)
+
+        lay.addWidget(card)
+
+        # Battle toggles card
+        tcard = self._make_card()
+        tlay = QVBoxLayout(tcard)
+        tlay.setContentsMargins(20, 18, 20, 18)
+        tlay.setSpacing(12)
+
+        tlay.addLayout(self._make_toggle_row("auto_attack", "Enable Auto Farming Attacks", "Master switch for multiplayer searching and troop deployment."))
+
+        self.sw_prefer_dead = ToggleSwitch(True, self.theme_key)
+        self._switches.append(self.sw_prefer_dead)
+        self._lockable_widgets.append(self.sw_prefer_dead)
+        tlay.addLayout(self._make_bound_toggle_row(
+            self.sw_prefer_dead,
+            "Prefer dead bases",
+            "Prioritize bases with full outer collectors and unlit defenses.",
+        ))
+
+        self.sw_end_early = ToggleSwitch(True, self.theme_key)
+        self._switches.append(self.sw_end_early)
+        self._lockable_widgets.append(self.sw_end_early)
+        tlay.addLayout(self._make_bound_toggle_row(
+            self.sw_end_early,
+            "End battle early (50% Loot Maxxing)",
+            "Leave once target damage % is reached or loot stops increasing.",
+        ))
+
+        self.sw_hero_abilities = ToggleSwitch(True, self.theme_key)
+        self._switches.append(self.sw_hero_abilities)
+        self._lockable_widgets.append(self.sw_hero_abilities)
+        tlay.addLayout(self._make_bound_toggle_row(
+            self.sw_hero_abilities,
+            "Activate hero abilities",
+            "Let AI trigger hero abilities during pushes.",
+        ))
+
+        btn_save_atk = QPushButton("Save Attack Settings")
+        btn_save_atk.setObjectName("PrimaryBtn")
+        btn_save_atk.setMaximumWidth(220)
+        btn_save_atk.clicked.connect(self._save_from_ui)
+        tlay.addWidget(btn_save_atk)
+
+        lay.addWidget(tcard)
+        lay.addStretch(1)
+        return page
+
+    def _make_bound_toggle_row(self, sw: ToggleSwitch, label: str, hint: str = "") -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        lbl = QLabel(label)
+        lbl.setStyleSheet("font-weight: 600;")
+        col.addWidget(lbl)
+        if hint:
+            h_lbl = QLabel(hint)
+            h_lbl.setObjectName("CardSub")
+            col.addWidget(h_lbl)
+        row.addLayout(col, 1)
+        row.addWidget(sw)
+        return row
+
     def _build_ai_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -855,11 +1004,32 @@ class COCDashboardWindow(QMainWindow):
         self._lockable_widgets.append(self.sw_coord_grid)
         tlay.addWidget(self.sw_coord_grid, 2, 3, Qt.AlignmentFlag.AlignLeft)
 
-        tlay.addWidget(QLabel("Custom AI Strategy Instructions"), 3, 0, 1, 4)
+        tlay.addWidget(QLabel("Token-Saving Frame Diff"), 3, 0)
+        self.sw_frame_diff = ToggleSwitch(True, self.theme_key)
+        self._switches.append(self.sw_frame_diff)
+        self._lockable_widgets.append(self.sw_frame_diff)
+        tlay.addWidget(self.sw_frame_diff, 3, 1, Qt.AlignmentFlag.AlignLeft)
+
+        tlay.addWidget(QLabel("Diff Threshold / Max Skips"), 3, 2)
+        diff_row = QHBoxLayout()
+        diff_row.setSpacing(8)
+        self.spn_diff_thresh = QDoubleSpinBox()
+        self.spn_diff_thresh.setRange(0.2, 15.0)
+        self.spn_diff_thresh.setSingleStep(0.3)
+        self._lockable_widgets.append(self.spn_diff_thresh)
+        diff_row.addWidget(self.spn_diff_thresh)
+
+        self.spn_max_skips = QSpinBox()
+        self.spn_max_skips.setRange(1, 30)
+        self._lockable_widgets.append(self.spn_max_skips)
+        diff_row.addWidget(self.spn_max_skips)
+        tlay.addLayout(diff_row, 3, 3)
+
+        tlay.addWidget(QLabel("Custom AI Strategy Instructions"), 4, 0, 1, 4)
         self.txt_prompt = QPlainTextEdit()
         self.txt_prompt.setMinimumHeight(96)
         self._lockable_widgets.append(self.txt_prompt)
-        tlay.addWidget(self.txt_prompt, 4, 0, 1, 4)
+        tlay.addWidget(self.txt_prompt, 5, 0, 1, 4)
 
         lay.addWidget(tune)
         lay.addStretch(1)
@@ -921,10 +1091,22 @@ class COCDashboardWindow(QMainWindow):
         self._lockable_widgets.append(self.spn_max_actions)
         llay.addWidget(self.spn_max_actions, 0, 3)
 
+        llay.addWidget(QLabel("Stuck-Loop Recovery Watchdog"), 1, 0)
+        self.sw_stuck_recovery = ToggleSwitch(True, self.theme_key)
+        self._switches.append(self.sw_stuck_recovery)
+        self._lockable_widgets.append(self.sw_stuck_recovery)
+        llay.addWidget(self.sw_stuck_recovery, 1, 1, Qt.AlignmentFlag.AlignLeft)
+
+        llay.addWidget(QLabel("Stuck Repeat Trigger (clicks)"), 1, 2)
+        self.spn_stuck_repeats = QSpinBox()
+        self.spn_stuck_repeats.setRange(2, 10)
+        self._lockable_widgets.append(self.spn_stuck_repeats)
+        llay.addWidget(self.spn_stuck_repeats, 1, 3)
+
         save_btn = QPushButton("Save Automation Settings")
         save_btn.setObjectName("PrimaryBtn")
         save_btn.clicked.connect(self._save_from_ui)
-        llay.addWidget(save_btn, 1, 0, 1, 2)
+        llay.addWidget(save_btn, 2, 0, 1, 2)
 
         lay.addWidget(limits)
         lay.addStretch(1)
@@ -1099,6 +1281,8 @@ class COCDashboardWindow(QMainWindow):
 
     def _load_cfg_into_ui(self) -> None:
         ai = self.cfg.get("ai", {})
+        atk = self.cfg.get("attack", {})
+        rec = self.cfg.get("recovery", {})
         auto = self.cfg.get("automation", {})
 
         provider = ai.get("provider", "OpenAI")
@@ -1118,11 +1302,32 @@ class COCDashboardWindow(QMainWindow):
         self.sw_coord_grid.blockSignals(True)
         self.sw_coord_grid.setChecked(bool(ai.get("coordinate_grid", True)))
         self.sw_coord_grid.blockSignals(False)
+        self.sw_frame_diff.setChecked(bool(ai.get("skip_unchanged_frames", True)))
+        self.spn_diff_thresh.setValue(float(ai.get("frame_diff_threshold", 1.5)))
+        self.spn_max_skips.setValue(int(ai.get("max_skipped_cycles", 5)))
         self.txt_prompt.setPlainText(ai.get("custom_instructions", ""))
+
+        # Attack settings
+        s_idx = self.cmb_strategy.findText(atk.get("strategy", "50% Loot Maxxing"))
+        self.cmb_strategy.setCurrentIndex(s_idx if s_idx >= 0 else 0)
+        m_idx = self.cmb_loot_mode.findData(atk.get("loot_match_mode", "either"))
+        self.cmb_loot_mode.setCurrentIndex(m_idx if m_idx >= 0 else 0)
+        self.spn_min_gold.setValue(int(atk.get("min_gold", 300000)))
+        self.spn_min_elixir.setValue(int(atk.get("min_elixir", 300000)))
+        self.spn_min_de.setValue(int(atk.get("min_dark_elixir", 2000)))
+        self.spn_max_next.setValue(int(atk.get("max_next_skips", 25)))
+        self.spn_end_pct.setValue(int(atk.get("end_battle_min_percent", 50)))
+        self.sw_prefer_dead.setChecked(bool(atk.get("prefer_dead_bases", True)))
+        self.sw_end_early.setChecked(bool(atk.get("end_battle_early", True)))
+        self.sw_hero_abilities.setChecked(bool(atk.get("use_hero_abilities", True)))
+
+        # Recovery settings
+        self.sw_stuck_recovery.setChecked(bool(rec.get("stuck_detection", True)))
+        self.spn_stuck_repeats.setValue(int(rec.get("stuck_max_repeats", 3)))
 
         self.inp_window_title.setText(self.cfg.get("window_title", "Clash of Clans"))
         self.inp_village_name.setText(self.cfg.get("village_name", "-DEAN-"))
-        self.spn_action_delay.setValue(float(auto.get("action_delay_sec", 0.4)))
+        self.spn_action_delay.setValue(float(auto.get("action_delay_sec", 0.35)))
         self.spn_max_actions.setValue(int(auto.get("max_actions_per_session", 0)))
 
         for key, switches in self._switch_pairs.items():
@@ -1150,7 +1355,26 @@ class COCDashboardWindow(QMainWindow):
         ai["timeout_sec"] = float(self.spn_timeout.value())
         ai["max_batch_actions"] = int(self.spn_max_batch.value())
         ai["coordinate_grid"] = bool(self.sw_coord_grid.isChecked())
+        ai["skip_unchanged_frames"] = bool(self.sw_frame_diff.isChecked())
+        ai["frame_diff_threshold"] = float(self.spn_diff_thresh.value())
+        ai["max_skipped_cycles"] = int(self.spn_max_skips.value())
         ai["custom_instructions"] = self.txt_prompt.toPlainText().strip()
+
+        atk = self.cfg.setdefault("attack", {})
+        atk["strategy"] = self.cmb_strategy.currentText()
+        atk["loot_match_mode"] = self.cmb_loot_mode.currentData() or "either"
+        atk["min_gold"] = int(self.spn_min_gold.value())
+        atk["min_elixir"] = int(self.spn_min_elixir.value())
+        atk["min_dark_elixir"] = int(self.spn_min_de.value())
+        atk["max_next_skips"] = int(self.spn_max_next.value())
+        atk["end_battle_min_percent"] = int(self.spn_end_pct.value())
+        atk["prefer_dead_bases"] = bool(self.sw_prefer_dead.isChecked())
+        atk["end_battle_early"] = bool(self.sw_end_early.isChecked())
+        atk["use_hero_abilities"] = bool(self.sw_hero_abilities.isChecked())
+
+        rec = self.cfg.setdefault("recovery", {})
+        rec["stuck_detection"] = bool(self.sw_stuck_recovery.isChecked())
+        rec["stuck_max_repeats"] = int(self.spn_stuck_repeats.value())
 
         auto = self.cfg.setdefault("automation", {})
         for key, switches in self._switch_pairs.items():
@@ -1217,7 +1441,7 @@ class COCDashboardWindow(QMainWindow):
                 "Enter your OpenAI-compatible API key in the 'AI & API' tab first\n"
                 "(or choose Ollama / LM Studio for a local model).",
             )
-            self._switch_page(1)
+            self._switch_page(2)
             return
 
         self.engine.start(cfg)
@@ -1358,16 +1582,20 @@ class COCDashboardWindow(QMainWindow):
     def _on_stats(self, st: SessionStats) -> None:
         self._last_stats = st
         self.val_cycles.setText(f"{st.cycles:,}")
-        self.sub_cycles.setText(f"{st.last_latency_ms} ms · {st.total_tokens:,} tokens")
+        self.sub_cycles.setText(f"{st.last_latency_ms} ms · {st.calls_saved} saved · {st.total_tokens:,} tok")
         self.val_actions.setText(f"{st.actions_executed:,}")
-        self.sub_actions.setText(f"{st.actions_simulated:,} dry-run · {st.errors} errors")
+        self.sub_actions.setText(
+            f"{st.actions_simulated} dry-run · {st.recoveries} recov · {st.errors} err"
+        )
         self.val_gold.setText(_fmt_int(st.gold))
         self.val_elixir.setText(_fmt_int(st.elixir))
         self.val_dark.setText(_fmt_int(st.dark_elixir))
-        self.sub_dark.setText(f"Builders free: {st.builders_free if st.builders_free is not None else '—'}")
+        atk_txt = f" · Atk:{st.attacks_started} Skip:{st.bases_skipped}" if (st.attacks_started or st.bases_skipped) else ""
+        self.sub_dark.setText(f"Builders free: {st.builders_free if st.builders_free is not None else '—'}{atk_txt}")
         self.lbl_screen_state.setText(f"Screen: {st.screen_state}")
+        enemy_part = f" · Enemy: {st.last_enemy_loot}" if st.last_enemy_loot else ""
         self.lbl_village_state.setText(
-            f"Village: {st.village_name or self.cfg.get('village_name', '—')} · Capture: {st.capture_method}"
+            f"Village: {st.village_name or self.cfg.get('village_name', '—')} · Capture: {st.capture_method}{enemy_part}"
         )
         self.lbl_observation.setText(st.last_observation)
         self.lbl_last_action.setText(st.last_action_text)
