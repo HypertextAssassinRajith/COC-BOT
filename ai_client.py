@@ -42,6 +42,7 @@ class AIDecision:
     enemy_gold: Optional[int] = None
     enemy_elixir: Optional[int] = None
     enemy_dark_elixir: Optional[int] = None
+    enemy_th: Optional[int] = None
     battle_percent: Optional[int] = None
     battle_stars: Optional[int] = None
     observation: str = ""
@@ -154,8 +155,8 @@ def encode_frame_base64(
     return b64, rw, rh
 
 
-def build_system_prompt(cfg: Dict[str, Any]) -> str:
-    """Build a strict JSON system prompt reflecting enabled switches, grid, and multi-action batching."""
+def build_system_prompt(cfg: Dict[str, Any], memory_context: str = "") -> str:
+    """Build a strict JSON system prompt reflecting enabled switches, grid, batching, and memory."""
     auto = cfg.get("automation", {})
     ai_cfg = cfg.get("ai", {})
     village_name = cfg.get("village_name", "").strip()
@@ -249,7 +250,7 @@ HARD SAFETY RULES:
 
 Extra user instructions:
 {custom or 'None'}
-
+{memory_context}
 Respond ONLY with a single valid JSON object (no markdown fences, no commentary) matching this schema:
 {{
   "screen": "home_village | builder_base | attack_search | battle | shop | clan | loading | popup | unknown",
@@ -263,7 +264,8 @@ Respond ONLY with a single valid JSON object (no markdown fences, no commentary)
   "enemy_loot": {{
     "gold": integer_or_null,
     "elixir": integer_or_null,
-    "dark_elixir": integer_or_null
+    "dark_elixir": integer_or_null,
+    "town_hall": integer_1_to_17_or_null
   }},
   "battle": {{
     "percent": integer_0_to_100_or_null,
@@ -398,6 +400,7 @@ def parse_decision_json(raw_text: str, max_batch: int = 8) -> AIDecision:
         enemy_gold=_to_int_or_none(enemy.get("gold")),
         enemy_elixir=_to_int_or_none(enemy.get("elixir")),
         enemy_dark_elixir=_to_int_or_none(enemy.get("dark_elixir")),
+        enemy_th=_to_int_or_none(enemy.get("town_hall") if enemy.get("town_hall") is not None else data.get("enemy_th")),
         battle_percent=_to_int_or_none(battle.get("percent")),
         battle_stars=_to_int_or_none(battle.get("stars")),
         observation=str(data.get("observation", "") or "").strip(),
@@ -439,6 +442,7 @@ class OpenAIVisionClient:
         frame_bgr: np.ndarray,
         cfg: Dict[str, Any],
         recent_history: Optional[List[str]] = None,
+        memory_context: str = "",
     ) -> AIDecision:
         ai_cfg = cfg.get("ai", {})
         use_grid = bool(ai_cfg.get("coordinate_grid", True))
@@ -453,7 +457,7 @@ class OpenAIVisionClient:
             grid_divisions=grid_divs,
         )
 
-        system_prompt = build_system_prompt(cfg)
+        system_prompt = build_system_prompt(cfg, memory_context=memory_context)
         history_block = ""
         if recent_history:
             history_block = "\nRecent bot actions:\n" + "\n".join(f"- {h}" for h in recent_history[-6:])
@@ -506,3 +510,31 @@ class OpenAIVisionClient:
         decision.completion_tokens = comp_tok
         decision.tokens_used = tokens
         return decision
+
+    def reflect_on_episode(self, category: str, episode_summary: str) -> Optional[str]:
+        """Cheap text-only self-reflection call (no image) to distill 1 reusable lesson."""
+        try:
+            resp = self.client.chat.completions.create(
+                model=self.model,
+                temperature=0.2,
+                max_tokens=90,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a Clash of Clans bot coach performing self-reflection. "
+                            "Given an attack or village management outcome, write ONE concise, concrete, "
+                            "actionable lesson (max 25 words) to improve future performance. "
+                            "Output ONLY the single sentence, no bullet points or quotes."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Category: {category}\nEpisode:\n{episode_summary}",
+                    },
+                ],
+            )
+            lesson = (resp.choices[0].message.content or "").strip().strip('"').strip("'")
+            return lesson if len(lesson) >= 8 else None
+        except Exception:
+            return None

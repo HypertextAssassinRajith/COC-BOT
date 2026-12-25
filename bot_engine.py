@@ -35,6 +35,7 @@ from discord_notifier import (
     COLOR_WARNING,
     DiscordNotifier,
 )
+from memory_store import MemoryStore
 
 LOGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
@@ -246,6 +247,7 @@ class BotEngine:
         self._last_bot_cursor: Optional[Tuple[int, int]] = None
         self._last_frame: Optional[np.ndarray] = None
         self.notifier = DiscordNotifier()
+        self.memory = MemoryStore()
 
     @property
     def is_running(self) -> bool:
@@ -433,6 +435,15 @@ class BotEngine:
         consecutive_ai_errors = 0
         was_in_battle = False
         current_battle_max_stars = 0
+        current_battle_max_pct: Optional[int] = None
+        current_battle_th: Optional[int] = None
+        current_offer_gold: Optional[int] = None
+        current_offer_elixir: Optional[int] = None
+        current_offer_de: Optional[int] = None
+        current_battle_actions: List[str] = []
+        current_battle_obs = ""
+        current_battle_searches = 0
+        last_live_click_for_landmark: Optional[Tuple[str, str, float, float]] = None
         prev_home_gold: Optional[int] = None
         prev_home_elixir: Optional[int] = None
         prev_home_de: Optional[int] = None
@@ -607,8 +618,24 @@ class BotEngine:
                 prev_diff_for_stuck = diff_score
                 last_fp = cur_fp
 
+                mem_cfg = cfg.get("memory", {})
+                mem_enabled = bool(mem_cfg.get("enabled", True))
+
+                # Spatial memory: if the previous live click caused a clear visual change, remember it
+                if mem_enabled and last_live_click_for_landmark is not None and prev_diff_for_stuck >= 3.5:
+                    lm_screen, lm_label, lm_x, lm_y = last_live_click_for_landmark
+                    self.memory.record_landmark_success(lm_screen, lm_label, lm_x, lm_y)
+                last_live_click_for_landmark = None
+
+                mem_context = self.memory.build_prompt_context(cfg) if mem_enabled else ""
+
                 try:
-                    decision = client.analyze_screen(frame, cfg, self.stats.recent_history)
+                    decision = client.analyze_screen(
+                        frame,
+                        cfg,
+                        self.stats.recent_history,
+                        memory_context=mem_context,
+                    )
                     consecutive_ai_errors = 0
                 except Exception as exc:
                     self.stats.errors += 1
@@ -666,10 +693,19 @@ class BotEngine:
                     or decision.enemy_elixir is not None
                     or decision.enemy_dark_elixir is not None
                 ):
+                    if decision.enemy_gold is not None:
+                        current_offer_gold = decision.enemy_gold
+                    if decision.enemy_elixir is not None:
+                        current_offer_elixir = decision.enemy_elixir
+                    if decision.enemy_dark_elixir is not None:
+                        current_offer_de = decision.enemy_dark_elixir
                     eg = f"{decision.enemy_gold:,}" if decision.enemy_gold is not None else "—"
                     ee = f"{decision.enemy_elixir:,}" if decision.enemy_elixir is not None else "—"
                     ed = f"{decision.enemy_dark_elixir:,}" if decision.enemy_dark_elixir is not None else "—"
-                    self.stats.last_enemy_loot = f"G:{eg} E:{ee} DE:{ed}"
+                    th_part = f" TH{decision.enemy_th}" if decision.enemy_th else ""
+                    self.stats.last_enemy_loot = f"G:{eg} E:{ee} DE:{ed}{th_part}"
+                if decision.enemy_th is not None:
+                    current_battle_th = decision.enemy_th
                 self.stats.last_observation = decision.observation or "-"
 
                 annotated = annotate_preview(
@@ -682,12 +718,16 @@ class BotEngine:
                 if self.on_frame:
                     self.on_frame(annotated, decision)
 
-                # Track battle / Stars per attack / Next-base skip telemetry
+                # Track battle / Stars per attack / Self-Learning Memory recording
                 if decision.screen == "battle":
                     if not was_in_battle:
                         self.stats.attacks_started += 1
                         was_in_battle = True
                         current_battle_max_stars = 0
+                        current_battle_max_pct = None
+                        current_battle_actions = []
+                        current_battle_obs = decision.observation or ""
+                        current_battle_searches = consecutive_next_skips
                         self._notify_discord(
                             "notify_battles",
                             f"Attack Started (#{self.stats.attacks_started})",
@@ -701,6 +741,14 @@ class BotEngine:
                             current_battle_max_stars,
                             max(0, min(3, int(decision.battle_stars))),
                         )
+                    if decision.battle_percent is not None:
+                        current_battle_max_pct = max(
+                            current_battle_max_pct or 0,
+                            max(0, min(100, int(decision.battle_percent))),
+                        )
+                    for a in decision.actions:
+                        if a.type not in ("wait", "none", ""):
+                            current_battle_actions.append(f"{a.type}:{a.reason or a.category}")
                     consecutive_next_skips = 0
                 else:
                     if was_in_battle:
@@ -716,6 +764,34 @@ class BotEngine:
                             "INFO",
                             f"Battle finished: recorded {current_battle_max_stars} star(s).",
                         )
+                        strat_name = str(atk_cfg.get("strategy", "50% Loot Maxxing"))
+                        if mem_enabled:
+                            rec_entry = self.memory.record_attack(
+                                strategy=strat_name,
+                                enemy_th=current_battle_th,
+                                stars=current_battle_max_stars,
+                                damage_percent=current_battle_max_pct,
+                                offer_gold=current_offer_gold,
+                                offer_elixir=current_offer_elixir,
+                                offer_dark=current_offer_de,
+                                searches=current_battle_searches,
+                                actions_summary=", ".join(current_battle_actions[:8]),
+                                observation=current_battle_obs,
+                            )
+                            self._emit_log(
+                                "INFO",
+                                f"[MEMORY] Logged attack ({strat_name} vs TH{current_battle_th or '?'}: "
+                                f"{current_battle_max_stars}★, {current_battle_max_pct or 0}%).",
+                            )
+                            if mem_cfg.get("ai_reflection_enabled", True):
+                                self._reflect_async(
+                                    client,
+                                    "attack",
+                                    f"Strategy={strat_name}, Enemy=TH{current_battle_th or '?'}, "
+                                    f"Result={current_battle_max_stars} stars / {current_battle_max_pct or '?'}%, "
+                                    f"Offered={current_offer_gold}G/{current_offer_elixir}E/{current_offer_de}DE, "
+                                    f"Actions={rec_entry['actions_summary']}",
+                                )
                         self._notify_discord(
                             "notify_battles",
                             f"Battle Finished — {current_battle_max_stars}★",
@@ -729,6 +805,12 @@ class BotEngine:
                         )
                         was_in_battle = False
                         current_battle_max_stars = 0
+                        current_battle_max_pct = None
+                        current_battle_th = None
+                        current_offer_gold = None
+                        current_offer_elixir = None
+                        current_offer_de = None
+                        current_battle_actions = []
 
                 first_act = decision.action
                 if decision.screen == "attack_search" and "next" in (first_act.reason or "").lower():
@@ -771,6 +853,21 @@ class BotEngine:
                             f"Stuck-loop detected ({stuck_repeat_count} identical '{first_act.type}' actions "
                             f"with minimal screen change). Running recovery...",
                         )
+                        if mem_enabled:
+                            self.memory.record_failed_spot(
+                                decision.screen,
+                                first_act.x_norm,
+                                first_act.y_norm,
+                                first_act.reason or first_act.type,
+                            )
+                            if mem_cfg.get("ai_reflection_enabled", True):
+                                self._reflect_async(
+                                    client,
+                                    "recovery",
+                                    f"Got stuck on screen={decision.screen} repeating {first_act.type} "
+                                    f"at ({first_act.x_norm}, {first_act.y_norm}) for '{first_act.reason}'. "
+                                    f"Observation: {decision.observation}",
+                                )
                         self._run_stuck_recovery(win_info, first_act, auto_cfg, rec_cfg)
                         stuck_repeat_count = 0
                         last_sig = None
@@ -784,6 +881,36 @@ class BotEngine:
 
                 all_wait = all(a.type in ("wait", "none", "") for a in decision.actions)
                 last_was_idle_wait = all_wait
+
+                # Track candidate landmark for spatial memory if live click executes
+                if (
+                    mem_enabled
+                    and not auto_cfg.get("dry_run", True)
+                    and first_act.type == "click"
+                    and first_act.x_norm is not None
+                    and first_act.y_norm is not None
+                    and first_act.reason
+                ):
+                    last_live_click_for_landmark = (
+                        decision.screen,
+                        first_act.reason,
+                        first_act.x_norm,
+                        first_act.y_norm,
+                    )
+
+                # Log village management events to persistent memory
+                if mem_enabled and not auto_cfg.get("dry_run", True):
+                    for a in decision.actions:
+                        if a.category in ("collect_resources", "auto_upgrade", "claim_rewards", "clan_donations") and a.type != "wait":
+                            self.memory.record_village_event(
+                                category=a.category,
+                                summary=a.reason or a.type,
+                                gold=self.stats.gold,
+                                elixir=self.stats.elixir,
+                                dark_elixir=self.stats.dark_elixir,
+                                builders_free=self.stats.builders_free,
+                            )
+                            break
 
                 aborted = self._handle_batch(win_info, decision, auto_cfg)
                 self._emit_stats()
@@ -1024,6 +1151,16 @@ class BotEngine:
                 self.stats.recent_history = self.stats.recent_history[-20:]
 
         return f"{prefix} {executed_label}".strip() if executed_label else ""
+
+    def _reflect_async(self, client: OpenAIVisionClient, category: str, episode_summary: str) -> None:
+        """Run cheap text-only AI self-reflection in a daemon thread and store the resulting lesson."""
+        def worker() -> None:
+            lesson = client.reflect_on_episode(category, episode_summary)
+            if lesson:
+                self.memory.add_lesson(category, lesson, source="ai_reflection")
+                self._emit_log("INFO", f"[LEARN] Self-reflection saved ({category}): {lesson}")
+
+        threading.Thread(target=worker, name="COC-Reflect", daemon=True).start()
 
     def _run_stuck_recovery(
         self,

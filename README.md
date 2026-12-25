@@ -26,7 +26,8 @@
 - **Token-Saving Frame Diff & Stuck Recovery** — Skips redundant AI calls when the screen hasn't changed, and detects repeated ineffective clicks (`ESC` + zoom-out + AI recovery hint).
 - **Human-Like Input & Break Scheduler (`⏱ Schedule` tab)** — Bezier curved mouse movement with pixel jitter, **pause-on-user-mouse-move** (yields control when you move your mouse), periodic randomized breaks, active-hours window, and auto-stop session timers.
 - **Clash Rekt Bot-Style Dashboard** — Live KPI cards (`Runtime`, `AI Cycles + $ Cost`, `Actions`, `Gold/hr`, `Elixir/hr`, `Dark Elixir/hr`), **Stars per Attack (0★–3★)** strip, **Live AI Vision** preview with numbered action crosshairs, Quick Switches, live logs, and 3 themes.
-- **Discord Notifications & Two-Way Remote Control (`💬 Discord` tab)** — Rich color-coded embeds + live screenshot attachments via Webhook or Bot Token (start/stop, battles & stars, errors/recovery/failsafe, breaks, periodic summaries), plus remote commands (`!status`, `!screen`, `!start`, `!pause`, `!stop`, `!dryrun on|off`, `!zoom`, `!logs`, `!help`) locked to your Discord User IDs.
+- **Self-Learning Memory (`🧠 Memory` tab)** — Persists an attack ledger (`memory/attacks.jsonl`, Strategy × Town Hall performance + auto-skipping weak TH matchups), verified UI/village coordinates & stuck-spot avoidance (`memory/village_map.json`), village event logs, and cheap text-only AI self-reflection lessons (`memory/lessons.json`) injected automatically into future prompts.
+- **Discord Notifications & Two-Way Remote Control (`💬 Discord` tab)** — Rich color-coded embeds + live screenshot attachments via Webhook or Bot Token (start/stop, battles & stars, errors/recovery/failsafe, breaks, periodic summaries), plus remote commands (`!status`, `!screen`, `!memory`, `!start`, `!pause`, `!stop`, `!dryrun on|off`, `!zoom`, `!logs`, `!help`) locked to your Discord User IDs.
 - **Secret Isolation** — Your API key, Discord Webhook URL, and Discord Bot Token are stored only in `config.local.json` (gitignored), never in `config.json` or logs.
 
 ---
@@ -145,6 +146,7 @@ COC-BOT/
 ├── home.py              # Entrypoint (launches PySide6 dashboard or --headless mode)
 ├── dashboard.py         # Clash Rekt Bot-style PySide6 desktop GUI
 ├── bot_engine.py        # Background capture -> AI vision -> Win32 action loop
+├── memory_store.py      # Persistent self-learning attack ledger, spatial map & lessons
 ├── discord_notifier.py  # Discord Webhook notifications & Bot REST remote control
 ├── ai_client.py         # OpenAI-compatible Vision API client & JSON decision parser
 ├── capture.py           # DPI-aware Google Play Games window capture & Win32 input

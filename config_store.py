@@ -7,9 +7,10 @@ in config.local.json (gitignored) so secrets are never accidentally committed.
 from __future__ import annotations
 
 import copy
+import datetime
 import json
 import os
-from typing import Any
+from typing import Any, Optional, Tuple
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -133,6 +134,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "notify_breaks": True,
         "summary_interval_min": 30,
     },
+    "memory": {
+        "enabled": True,
+        "ai_reflection_enabled": True,
+        "skip_weak_th": True,
+        "skip_min_samples": 3,
+        "skip_min_avg_stars": 1.0,
+        "max_lessons_in_prompt": 10,
+    },
     "automation": {
         "dry_run": True,
         "collect_resources": True,
@@ -200,3 +209,74 @@ def save_config(cfg: dict[str, Any]) -> None:
     }
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(public_cfg, f, indent=4)
+
+
+def strip_secrets(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of cfg with API keys and Discord tokens/webhooks cleared."""
+    clean = copy.deepcopy(cfg)
+    if isinstance(clean.get("ai"), dict):
+        clean["ai"]["api_key"] = ""
+    if isinstance(clean.get("discord"), dict):
+        clean["discord"]["webhook_url"] = ""
+        clean["discord"]["bot_token"] = ""
+    return clean
+
+
+def export_settings_file(
+    path: str,
+    cfg: dict[str, Any],
+    include_secrets: bool = False,
+    memory_bundle: Optional[dict[str, Any]] = None,
+) -> None:
+    """Export settings (and optionally secrets & self-learning memory) to a JSON file."""
+    cfg_out = copy.deepcopy(cfg) if include_secrets else strip_secrets(cfg)
+    payload: dict[str, Any] = {
+        "format": "coc-ai-bot-settings",
+        "version": 1,
+        "exported_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "includes_secrets": bool(include_secrets),
+        "config": cfg_out,
+    }
+    if memory_bundle is not None:
+        payload["memory_bundle"] = memory_bundle
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+
+
+def import_settings_file(
+    path: str,
+    current_cfg: dict[str, Any],
+) -> Tuple[dict[str, Any], Optional[dict[str, Any]]]:
+    """Load and validate an exported settings JSON file, merging safely with defaults.
+
+    Preserves existing local secrets if the imported file has blank secret fields.
+    Returns (merged_config, optional_memory_bundle).
+    """
+    with open(path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid settings file: root JSON value must be an object.")
+
+    memory_bundle: Optional[dict[str, Any]] = None
+    if raw.get("format") == "coc-ai-bot-settings" and isinstance(raw.get("config"), dict):
+        imported_cfg = raw["config"]
+        if isinstance(raw.get("memory_bundle"), dict):
+            memory_bundle = raw["memory_bundle"]
+    else:
+        # Also allow importing raw config.local.json / config.json files directly
+        imported_cfg = raw
+
+    merged = _deep_merge(DEFAULT_CONFIG, imported_cfg)
+
+    # Keep existing local secrets if the imported file had them stripped/blank
+    cur_ai = current_cfg.get("ai", {}) if isinstance(current_cfg.get("ai"), dict) else {}
+    if not merged["ai"].get("api_key") and cur_ai.get("api_key"):
+        merged["ai"]["api_key"] = cur_ai["api_key"]
+
+    cur_disc = current_cfg.get("discord", {}) if isinstance(current_cfg.get("discord"), dict) else {}
+    if not merged["discord"].get("webhook_url") and cur_disc.get("webhook_url"):
+        merged["discord"]["webhook_url"] = cur_disc["webhook_url"]
+    if not merged["discord"].get("bot_token") and cur_disc.get("bot_token"):
+        merged["discord"]["bot_token"] = cur_disc["bot_token"]
+
+    return merged, memory_bundle

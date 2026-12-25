@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -37,7 +38,13 @@ from PySide6.QtWidgets import (
 from ai_client import OpenAIVisionClient, draw_coordinate_grid
 from bot_engine import LOGS_DIR, BotEngine, SessionStats
 from capture import capture_window, find_game_window, zoom_out_village
-from config_store import PROVIDER_PRESETS, load_config, save_config
+from config_store import (
+    PROVIDER_PRESETS,
+    export_settings_file,
+    import_settings_file,
+    load_config,
+    save_config,
+)
 from discord_notifier import (
     COLOR_DANGER,
     COLOR_INFO,
@@ -47,7 +54,7 @@ from discord_notifier import (
     DiscordRemoteController,
 )
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 
 ATTACK_STRATEGIES = [
     "50% Loot Maxxing",
@@ -472,6 +479,7 @@ class COCDashboardWindow(QMainWindow):
         self.pages.addWidget(self._wrap_scroll(self._build_dashboard_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_attack_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_ai_page()))
+        self.pages.addWidget(self._wrap_scroll(self._build_memory_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_automation_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_schedule_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_discord_page()))
@@ -532,12 +540,13 @@ class COCDashboardWindow(QMainWindow):
             "⊞  Dashboard",
             "⚔  Attack",
             "✦  AI & API",
+            "🧠  Memory",
             "⚙  Automation",
             "⏱  Schedule",
             "💬  Discord",
             "🎮  Google Play Games",
             "☰  Logs",
-            "☀  Appearance",
+            "☀  Appearance & Backup",
         ]
         self.nav_buttons: List[QPushButton] = []
         for idx, text in enumerate(nav_items):
@@ -1130,6 +1139,127 @@ class COCDashboardWindow(QMainWindow):
         lay.addStretch(1)
         return page
 
+    def _build_memory_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(28, 22, 28, 28)
+        lay.setSpacing(16)
+
+        title = QLabel("SELF-LEARNING MEMORY")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+        sub = QLabel(
+            "Learns from past attacks (Strategy × Town Hall performance), verified UI coordinates, "
+            "and AI self-reflection lessons — injected automatically into future prompts."
+        )
+        sub.setObjectName("PageSubtitle")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        # Settings card
+        scard = self._make_card()
+        slay = QGridLayout(scard)
+        slay.setContentsMargins(20, 18, 20, 18)
+        slay.setSpacing(12)
+        slay.setColumnStretch(1, 1)
+        slay.setColumnStretch(3, 1)
+
+        slay.addWidget(QLabel("Enable Self-Learning Memory"), 0, 0)
+        self.sw_mem_enabled = ToggleSwitch(True, self.theme_key)
+        self._switches.append(self.sw_mem_enabled)
+        self._lockable_widgets.append(self.sw_mem_enabled)
+        slay.addWidget(self.sw_mem_enabled, 0, 1, Qt.AlignmentFlag.AlignLeft)
+
+        slay.addWidget(QLabel("AI Self-Reflection (text-only)"), 0, 2)
+        self.sw_mem_reflect = ToggleSwitch(True, self.theme_key)
+        self._switches.append(self.sw_mem_reflect)
+        self._lockable_widgets.append(self.sw_mem_reflect)
+        slay.addWidget(self.sw_mem_reflect, 0, 3, Qt.AlignmentFlag.AlignLeft)
+
+        slay.addWidget(QLabel("Auto-Skip Weak Town Halls"), 1, 0)
+        self.sw_mem_skip_th = ToggleSwitch(True, self.theme_key)
+        self._switches.append(self.sw_mem_skip_th)
+        self._lockable_widgets.append(self.sw_mem_skip_th)
+        slay.addWidget(self.sw_mem_skip_th, 1, 1, Qt.AlignmentFlag.AlignLeft)
+
+        slay.addWidget(QLabel("Max Lessons in Prompt"), 1, 2)
+        self.spn_mem_max_lessons = QSpinBox()
+        self.spn_mem_max_lessons.setRange(1, 25)
+        self._lockable_widgets.append(self.spn_mem_max_lessons)
+        slay.addWidget(self.spn_mem_max_lessons, 1, 3)
+
+        slay.addWidget(QLabel("Min Attacks Before Skip TH"), 2, 0)
+        self.spn_mem_min_samples = QSpinBox()
+        self.spn_mem_min_samples.setRange(1, 30)
+        self._lockable_widgets.append(self.spn_mem_min_samples)
+        slay.addWidget(self.spn_mem_min_samples, 2, 1)
+
+        slay.addWidget(QLabel("Min Avg Stars to Keep TH"), 2, 2)
+        self.spn_mem_min_stars = QDoubleSpinBox()
+        self.spn_mem_min_stars.setRange(0.2, 3.0)
+        self.spn_mem_min_stars.setSingleStep(0.2)
+        self._lockable_widgets.append(self.spn_mem_min_stars)
+        slay.addWidget(self.spn_mem_min_stars, 2, 3)
+
+        mbtn_row = QHBoxLayout()
+        btn_save_mem = QPushButton("Save Memory Settings")
+        btn_save_mem.setObjectName("PrimaryBtn")
+        btn_save_mem.clicked.connect(self._save_from_ui)
+        mbtn_row.addWidget(btn_save_mem)
+
+        btn_refresh_mem = QPushButton("↻ Refresh Memory")
+        btn_refresh_mem.clicked.connect(self._refresh_memory_view)
+        mbtn_row.addWidget(btn_refresh_mem)
+
+        btn_clear_mem = QPushButton("Clear All Memory")
+        btn_clear_mem.setObjectName("DangerBtn")
+        btn_clear_mem.clicked.connect(self._clear_memory_confirmed)
+        mbtn_row.addWidget(btn_clear_mem)
+        mbtn_row.addStretch(1)
+        slay.addLayout(mbtn_row, 3, 0, 1, 4)
+        lay.addWidget(scard)
+
+        # Teach manual lesson card
+        tcard = self._make_card()
+        tlay = QHBoxLayout(tcard)
+        tlay.setContentsMargins(18, 14, 18, 14)
+        tlay.setSpacing(10)
+
+        self.cmb_lesson_cat = QComboBox()
+        self.cmb_lesson_cat.addItems(["attack", "village", "ui", "recovery"])
+        self.cmb_lesson_cat.setFixedWidth(110)
+        tlay.addWidget(self.cmb_lesson_cat)
+
+        self.inp_manual_lesson = QLineEdit()
+        self.inp_manual_lesson.setPlaceholderText("Teach the bot a permanent rule (e.g. 'Always deploy Warden behind Dragons on air mode')...")
+        tlay.addWidget(self.inp_manual_lesson, 1)
+
+        btn_add_lesson = QPushButton("+ Add Lesson")
+        btn_add_lesson.setObjectName("PrimaryBtn")
+        btn_add_lesson.clicked.connect(self._add_manual_lesson)
+        tlay.addWidget(btn_add_lesson)
+        lay.addWidget(tcard)
+
+        # Live memory inspector card
+        vcard = self._make_card()
+        vlay = QVBoxLayout(vcard)
+        vlay.setContentsMargins(18, 16, 18, 16)
+        vlay.setSpacing(10)
+
+        vh = QLabel("✦  Learned Attack Stats, Landmarks & Lessons")
+        vh.setObjectName("CardTitle")
+        vlay.addWidget(vh)
+
+        self.txt_memory_view = QPlainTextEdit()
+        self.txt_memory_view.setObjectName("LogView")
+        self.txt_memory_view.setReadOnly(True)
+        self.txt_memory_view.setMinimumHeight(260)
+        vlay.addWidget(self.txt_memory_view)
+
+        lay.addWidget(vcard)
+        lay.addStretch(1)
+        return page
+
     def _build_automation_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -1458,7 +1588,7 @@ class COCDashboardWindow(QMainWindow):
         rlay.addLayout(pr_row, 4, 1, 1, 2)
 
         cmd_help = QLabel(
-            "Commands:  !status  ·  !screen  ·  !start  ·  !pause  ·  !stop  ·  !dryrun on|off  ·  !zoom  ·  !logs [n]  ·  !help"
+            "Commands:  !status  ·  !screen  ·  !memory  ·  !start  ·  !pause  ·  !stop  ·  !dryrun on|off  ·  !zoom  ·  !logs [n]  ·  !help"
         )
         cmd_help.setObjectName("CardSub")
         cmd_help.setWordWrap(True)
@@ -1591,11 +1721,12 @@ class COCDashboardWindow(QMainWindow):
         lay.setContentsMargins(28, 22, 28, 28)
         lay.setSpacing(16)
 
-        title = QLabel("APPEARANCE")
+        title = QLabel("APPEARANCE & BACKUP")
         title.setObjectName("PageTitle")
         lay.addWidget(title)
-        sub = QLabel("Switch between Clash Rekt Bot-inspired color themes.")
+        sub = QLabel("Switch themes and export or import your bot settings to back up or move between PCs.")
         sub.setObjectName("PageSubtitle")
+        sub.setWordWrap(True)
         lay.addWidget(sub)
 
         card = self._make_card()
@@ -1612,6 +1743,66 @@ class COCDashboardWindow(QMainWindow):
             row.addWidget(btn)
 
         lay.addWidget(card)
+
+        # Settings Export & Import card
+        bcard = self._make_card()
+        blay = QVBoxLayout(bcard)
+        blay.setContentsMargins(20, 18, 20, 18)
+        blay.setSpacing(12)
+
+        bt = QLabel("⇄  Export & Import Settings")
+        bt.setObjectName("CardTitle")
+        blay.addWidget(bt)
+        bs = QLabel(
+            "Export your Attack, AI, Automation, Schedule, and Discord settings to a JSON file. "
+            "Secrets are stripped by default so exports are safe to share; importing a redacted file keeps your existing keys."
+        )
+        bs.setObjectName("CardSub")
+        bs.setWordWrap(True)
+        blay.addWidget(bs)
+
+        self.sw_export_secrets = ToggleSwitch(False, self.theme_key)
+        self._switches.append(self.sw_export_secrets)
+        blay.addLayout(
+            self._make_bound_toggle_row(
+                self.sw_export_secrets,
+                "Include API Key & Discord Secrets in export",
+                "Turn ON only for your own private backups — keep OFF when sharing settings.",
+            )
+        )
+
+        self.sw_export_memory = ToggleSwitch(True, self.theme_key)
+        self._switches.append(self.sw_export_memory)
+        blay.addLayout(
+            self._make_bound_toggle_row(
+                self.sw_export_memory,
+                "Include Self-Learning Memory (lessons & landmarks)",
+                "Bundles your learned lessons and verified UI landmarks with the exported JSON.",
+            )
+        )
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(10)
+        btn_export = QPushButton("⬆  Export Settings (.json)")
+        btn_export.setObjectName("PrimaryBtn")
+        btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_export.clicked.connect(self._export_settings_dialog)
+        act_row.addWidget(btn_export)
+
+        btn_import = QPushButton("⬇  Import Settings (.json)")
+        btn_import.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_import.clicked.connect(self._import_settings_dialog)
+        self._lockable_widgets.append(btn_import)
+        act_row.addWidget(btn_import)
+        act_row.addStretch(1)
+        blay.addLayout(act_row)
+
+        self.lbl_backup_status = QLabel("")
+        self.lbl_backup_status.setObjectName("CardSub")
+        self.lbl_backup_status.setWordWrap(True)
+        blay.addWidget(self.lbl_backup_status)
+
+        lay.addWidget(bcard)
         lay.addStretch(1)
         return page
 
@@ -1622,6 +1813,8 @@ class COCDashboardWindow(QMainWindow):
         self.pages.setCurrentIndex(index)
         for i, btn in enumerate(self.nav_buttons):
             btn.setChecked(i == index)
+        if index == 3:
+            self._refresh_memory_view()
 
     def _apply_theme(self, key: str) -> None:
         self.theme_key = key if key in SCHEMES else "night"
@@ -1635,12 +1828,103 @@ class COCDashboardWindow(QMainWindow):
         self._apply_theme(key)
         save_config(self.cfg)
 
+    def _export_settings_dialog(self) -> None:
+        cfg = self._collect_cfg_from_ui()
+        default_name = f"coc_bot_settings_{time.strftime('%Y%m%d_%H%M%S')}.json"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export COC AI Bot Settings",
+            default_name,
+            "JSON Files (*.json);;All Files (*)",
+        )
+        if not path:
+            return
+        include_secrets = bool(self.sw_export_secrets.isChecked())
+        memory_bundle = None
+        if self.sw_export_memory.isChecked():
+            memory_bundle = {
+                "lessons": self.engine.memory.get_lessons(),
+                "village_map": self.engine.memory.get_village_map(),
+            }
+        c = SCHEMES.get(self.theme_key, SCHEMES["night"])
+        try:
+            export_settings_file(
+                path,
+                cfg,
+                include_secrets=include_secrets,
+                memory_bundle=memory_bundle,
+            )
+            sec_note = "including secrets" if include_secrets else "secrets stripped"
+            mem_note = " + memory" if memory_bundle is not None else ""
+            msg = f"Exported settings ({sec_note}{mem_note}) to {path}"
+            self.lbl_backup_status.setStyleSheet(f"color: {c['success']}; font-weight: 600;")
+            self.lbl_backup_status.setText(msg)
+            self._on_log("INFO", f"{time.strftime('%H:%M:%S')} [INFO] {msg}")
+        except Exception as exc:
+            self.lbl_backup_status.setStyleSheet(f"color: {c['danger']}; font-weight: 600;")
+            self.lbl_backup_status.setText(f"Export failed: {exc}")
+
+    def _import_settings_dialog(self) -> None:
+        if self.engine.is_running:
+            QMessageBox.warning(self, "Bot Running", "Stop the bot before importing settings.")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import COC AI Bot Settings",
+            "",
+            "JSON Files (*.json);;All Files (*)",
+        )
+        if not path:
+            return
+        c = SCHEMES.get(self.theme_key, SCHEMES["night"])
+        try:
+            merged, mem_bundle = import_settings_file(path, self._collect_cfg_from_ui())
+            self.cfg = merged
+            save_config(self.cfg)
+            self.engine.update_config(self.cfg)
+            self._load_cfg_into_ui()
+            self._apply_theme(self.cfg.get("theme", "night"))
+            self._sync_discord_remote()
+
+            mem_restored = 0
+            if isinstance(mem_bundle, dict):
+                for lesson in mem_bundle.get("lessons", []) or []:
+                    if isinstance(lesson, dict) and lesson.get("text"):
+                        self.engine.memory.add_lesson(
+                            str(lesson.get("category", "general")),
+                            str(lesson.get("text", "")),
+                            source=str(lesson.get("source", "imported")),
+                        )
+                        mem_restored += 1
+                vmap = mem_bundle.get("village_map")
+                if isinstance(vmap, dict):
+                    for lm in (vmap.get("landmarks") or {}).values():
+                        if isinstance(lm, dict) and lm.get("label"):
+                            self.engine.memory.record_landmark_success(
+                                str(lm.get("screen", "home_village")),
+                                str(lm.get("label", "")),
+                                float(lm.get("x", 0.5)),
+                                float(lm.get("y", 0.5)),
+                            )
+                self._refresh_memory_view()
+
+            mem_txt = f" (+ {mem_restored} learned lessons)" if mem_restored else ""
+            msg = f"Imported settings{mem_txt} from {path}"
+            self.lbl_backup_status.setStyleSheet(f"color: {c['success']}; font-weight: 600;")
+            self.lbl_backup_status.setText(msg)
+            self._on_log("INFO", f"{time.strftime('%H:%M:%S')} [INFO] {msg}")
+        except Exception as exc:
+            self.lbl_backup_status.setStyleSheet(f"color: {c['danger']}; font-weight: 600;")
+            self.lbl_backup_status.setText(f"Import failed: {exc}")
+            QMessageBox.critical(self, "Import Failed", f"Could not import settings:\n{exc}")
+
     def _load_cfg_into_ui(self) -> None:
         ai = self.cfg.get("ai", {})
         atk = self.cfg.get("attack", {})
         rec = self.cfg.get("recovery", {})
         sched = self.cfg.get("schedule", {})
         disc = self.cfg.get("discord", {})
+        mem = self.cfg.get("memory", {})
         auto = self.cfg.get("automation", {})
 
         provider = ai.get("provider", "OpenAI")
@@ -1710,6 +1994,15 @@ class COCDashboardWindow(QMainWindow):
         self.inp_disc_users.setText(str(disc.get("allowed_user_ids", "")))
         self.inp_disc_prefix.setText(str(disc.get("command_prefix", "!")))
         self.spn_disc_poll.setValue(float(disc.get("poll_interval_sec", 4.0)))
+
+        # Memory settings
+        self.sw_mem_enabled.setChecked(bool(mem.get("enabled", True)))
+        self.sw_mem_reflect.setChecked(bool(mem.get("ai_reflection_enabled", True)))
+        self.sw_mem_skip_th.setChecked(bool(mem.get("skip_weak_th", True)))
+        self.spn_mem_min_samples.setValue(int(mem.get("skip_min_samples", 3)))
+        self.spn_mem_min_stars.setValue(float(mem.get("skip_min_avg_stars", 1.0)))
+        self.spn_mem_max_lessons.setValue(int(mem.get("max_lessons_in_prompt", 10)))
+        self._refresh_memory_view()
 
         self.inp_window_title.setText(self.cfg.get("window_title", "Clash of Clans"))
         self.inp_village_name.setText(self.cfg.get("village_name", "-DEAN-"))
@@ -1792,6 +2085,14 @@ class COCDashboardWindow(QMainWindow):
         disc["command_prefix"] = self.inp_disc_prefix.text().strip() or "!"
         disc["poll_interval_sec"] = float(self.spn_disc_poll.value())
 
+        mem = self.cfg.setdefault("memory", {})
+        mem["enabled"] = bool(self.sw_mem_enabled.isChecked())
+        mem["ai_reflection_enabled"] = bool(self.sw_mem_reflect.isChecked())
+        mem["skip_weak_th"] = bool(self.sw_mem_skip_th.isChecked())
+        mem["skip_min_samples"] = int(self.spn_mem_min_samples.value())
+        mem["skip_min_avg_stars"] = float(self.spn_mem_min_stars.value())
+        mem["max_lessons_in_prompt"] = int(self.spn_mem_max_lessons.value())
+
         auto = self.cfg.setdefault("automation", {})
         for key, switches in self._switch_pairs.items():
             if switches:
@@ -1873,6 +2174,55 @@ class COCDashboardWindow(QMainWindow):
         self.lbl_discord_status.setText(msg)
         self._on_log("INFO" if ok else "ERROR", f"{time.strftime('%H:%M:%S')} [{'OK' if ok else 'ERROR'}] {msg}")
 
+    def _refresh_memory_view(self) -> None:
+        mem = self.engine.memory
+        lines = [mem.summary_text()]
+        vmap = mem.get_village_map()
+        landmarks = sorted(
+            vmap.get("landmarks", {}).values(),
+            key=lambda x: int(x.get("count", 0)),
+            reverse=True,
+        )[:10]
+        if landmarks:
+            lines.append("\nVerified UI / Village Landmarks:")
+            for lm in landmarks:
+                lines.append(
+                    f"• [{lm['screen']}] '{lm['label']}' -> ({lm['x']:.3f}, {lm['y']:.3f}) [{lm['count']}x]"
+                )
+        avoid = vmap.get("avoid", [])[-8:]
+        if avoid:
+            lines.append("\nAvoid Spots (previously stuck):")
+            for a in avoid:
+                lines.append(f"• [{a['screen']}] ({a['x']:.3f}, {a['y']:.3f}) — {a['reason']}")
+        events = mem.get_village_events(limit=8)
+        if events:
+            lines.append("\nRecent Village Actions:")
+            for ev in reversed(events):
+                lines.append(f"• {ev.get('at', '')} [{ev.get('category', '')}] {ev.get('summary', '')}")
+        self.txt_memory_view.setPlainText("\n".join(lines))
+
+    def _add_manual_lesson(self) -> None:
+        text = self.inp_manual_lesson.text().strip()
+        if not text:
+            return
+        cat = self.cmb_lesson_cat.currentText()
+        self.engine.memory.add_lesson(cat, text, source="user")
+        self.inp_manual_lesson.clear()
+        self._refresh_memory_view()
+        self._on_log("INFO", f"{time.strftime('%H:%M:%S')} [LEARN] Added manual {cat} lesson: {text}")
+
+    def _clear_memory_confirmed(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Clear All Memory",
+            "Reset all learned attack stats, UI landmarks, avoid spots, and lessons?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.engine.memory.clear_all()
+            self._refresh_memory_view()
+            self._on_log("INFO", f"{time.strftime('%H:%M:%S')} [MEMORY] Cleared all learned memory.")
+
     def _on_discord_command(self, cmd: str, arg: str, author: str) -> None:
         """Handle two-way Discord remote-control commands safely on the Qt main thread."""
         prefix = self.cfg.get("discord", {}).get("command_prefix", "!") or "!"
@@ -1892,6 +2242,7 @@ class COCDashboardWindow(QMainWindow):
                 fields=[
                     (f"{prefix}status", "Live status, loot/hr, stars & API cost", False),
                     (f"{prefix}screen", "Capture & upload live Clash of Clans screenshot", False),
+                    (f"{prefix}memory", "View learned attack stats & AI self-reflection lessons", False),
                     (f"{prefix}start / {prefix}pause / {prefix}stop", "Start, pause/resume, or stop the bot", False),
                     (f"{prefix}dryrun on|off", "Toggle Observe-Only Dry-Run mode", False),
                     (f"{prefix}zoom", "Send zoom-out mouse wheel notches", False),
@@ -1976,6 +2327,12 @@ class COCDashboardWindow(QMainWindow):
                 send_reply("Zoomed Out", f"Sent {notches} zoom-out notches to `{info.title}`.", color=COLOR_SUCCESS)
             else:
                 send_reply("Zoom Failed", f"Window `{title}` not found.", color=COLOR_DANGER)
+        elif cmd in ("memory", "learn", "lessons"):
+            send_reply(
+                "Self-Learning Memory Summary",
+                f"```\n{self.engine.memory.summary_text()[:3800]}\n```",
+                color=COLOR_INFO,
+            )
         elif cmd == "logs":
             try:
                 count = max(1, min(30, int(arg))) if arg else 15

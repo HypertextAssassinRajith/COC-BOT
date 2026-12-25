@@ -43,9 +43,11 @@ def run_headless() -> int:
         if cmd in ("help", "commands"):
             remote.reply_embed(
                 "COC AI Bot (Headless) — Commands",
-                f"`{prefix}status`, `{prefix}screen`, `{prefix}start`, `{prefix}pause`, "
+                f"`{prefix}status`, `{prefix}screen`, `{prefix}memory`, `{prefix}start`, `{prefix}pause`, "
                 f"`{prefix}stop`, `{prefix}dryrun on|off`, `{prefix}zoom`, `{prefix}logs`",
             )
+        elif cmd in ("memory", "learn", "lessons"):
+            remote.reply_embed("Self-Learning Memory", f"```\n{engine.memory.summary_text()[:3800]}\n```")
         elif cmd == "status":
             state = "Paused" if engine.is_paused else ("Running" if engine.is_running else "Idle")
             remote.reply_embed(f"Bot Status: {state}", engine.stats.last_observation, fields=engine._summary_fields())
