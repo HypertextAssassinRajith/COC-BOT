@@ -1,21 +1,13 @@
-"""Quick debug script: capture screen, save the village name region crops 
-with different preprocessing so we can inspect what Tesseract sees."""
-import subprocess, numpy as np, cv2, os
+"""Quick debug script: capture Google Play Games screen, save the village name region crops."""
+import cv2
+import numpy as np
+from capture import capture_window
 
-ADB_PATH = r"D:\Program Files\Microvirt\MEmu\adb.exe"
-DEVICE_ID = "127.0.0.1:21503"
-
-# Capture screen
-process = subprocess.Popen(
-    [ADB_PATH, "-s", DEVICE_ID, "exec-out", "screencap", "-p"],
-    stdout=subprocess.PIPE
-)
-img_bytes = process.stdout.read()
-img_np = np.frombuffer(img_bytes, np.uint8)
-screen = cv2.imdecode(img_np, cv2.IMREAD_COLOR)
+# Capture screen from Google Play Games on PC
+screen, info, status = capture_window()
 
 if screen is None:
-    print("Failed to capture screen")
+    print(f"Failed to capture screen: {status}")
     exit(1)
 
 h, w = screen.shape[:2]

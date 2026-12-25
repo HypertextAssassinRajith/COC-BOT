@@ -1,0 +1,1387 @@
+"""Clash Rekt Bot-inspired PySide6 desktop dashboard for COC AI Bot (Google Play Games on PC)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDoubleSpinBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ai_client import OpenAIVisionClient
+from bot_engine import LOGS_DIR, BotEngine, SessionStats
+from capture import capture_window, find_game_window
+from config_store import PROVIDER_PRESETS, load_config, save_config
+
+APP_VERSION = "2.0.0"
+
+SCHEMES: Dict[str, Dict[str, str]] = {
+    "night": {
+        "name": "Rekt Night",
+        "bg": "#0B0E1A",
+        "sidebar": "#0D1120",
+        "surface": "#131830",
+        "surface2": "#1B2142",
+        "surface3": "#252C55",
+        "border": "#2C3463",
+        "text": "#ECEFFA",
+        "muted": "#A3ABCF",
+        "faint": "#6E77A3",
+        "primary": "#FF3B5C",
+        "primary_hover": "#FF6079",
+        "primary_text": "#FFFFFF",
+        "gold": "#FFB938",
+        "success": "#22D39A",
+        "warning": "#FFB938",
+        "danger": "#FF3B5C",
+        "info": "#4CC2FF",
+        "elixir": "#D57BFF",
+        "track_off": "#3A4273",
+        "knob": "#FFFFFF",
+        "log_bg": "#080A14",
+    },
+    "day": {
+        "name": "Rekt Day",
+        "bg": "#F3F5FB",
+        "sidebar": "#E9EDF7",
+        "surface": "#FFFFFF",
+        "surface2": "#EEF1F9",
+        "surface3": "#E1E6F3",
+        "border": "#CDD3E6",
+        "text": "#141831",
+        "muted": "#4C5478",
+        "faint": "#7A82A6",
+        "primary": "#D81E45",
+        "primary_hover": "#EE3158",
+        "primary_text": "#FFFFFF",
+        "gold": "#B97800",
+        "success": "#0E9F6E",
+        "warning": "#B97800",
+        "danger": "#D81E45",
+        "info": "#0B79C2",
+        "elixir": "#9333EA",
+        "track_off": "#B9C0D8",
+        "knob": "#FFFFFF",
+        "log_bg": "#FFFFFF",
+    },
+    "contrast": {
+        "name": "High Contrast",
+        "bg": "#000000",
+        "sidebar": "#050505",
+        "surface": "#080808",
+        "surface2": "#121212",
+        "surface3": "#1E1E1E",
+        "border": "#FFFFFF",
+        "text": "#FFFFFF",
+        "muted": "#E5E5E5",
+        "faint": "#B8B8B8",
+        "primary": "#FFE500",
+        "primary_hover": "#FFF27A",
+        "primary_text": "#000000",
+        "gold": "#FFE500",
+        "success": "#3DFF8B",
+        "warning": "#FFE500",
+        "danger": "#FF5C5C",
+        "info": "#5CD6FF",
+        "elixir": "#F0A8FF",
+        "track_off": "#5A5A5A",
+        "knob": "#FFFFFF",
+        "log_bg": "#000000",
+    },
+}
+
+
+def build_stylesheet(scheme_key: str) -> str:
+    c = SCHEMES.get(scheme_key, SCHEMES["night"])
+    return f"""
+    QMainWindow, QWidget {{
+        background-color: {c['bg']};
+        color: {c['text']};
+        font-family: "Segoe UI", "Inter", sans-serif;
+        font-size: 13px;
+    }}
+    QFrame#Sidebar {{
+        background-color: {c['sidebar']};
+        border-right: 1px solid {c['border']};
+    }}
+    QFrame#Card {{
+        background-color: {c['surface']};
+        border: 1px solid {c['border']};
+        border-radius: 14px;
+    }}
+    QFrame#StatCard {{
+        background-color: {c['surface']};
+        border: 1px solid {c['border']};
+        border-radius: 12px;
+    }}
+    QFrame#SubCard {{
+        background-color: {c['surface2']};
+        border: 1px solid {c['border']};
+        border-radius: 10px;
+    }}
+    QLabel {{
+        background: transparent;
+    }}
+    QLabel#PageTitle {{
+        font-size: 26px;
+        font-weight: 900;
+        letter-spacing: 0.8px;
+        color: {c['text']};
+    }}
+    QLabel#PageSubtitle {{
+        font-size: 13px;
+        color: {c['muted']};
+    }}
+    QLabel#CardTitle {{
+        font-size: 15px;
+        font-weight: 700;
+        color: {c['text']};
+    }}
+    QLabel#CardSub {{
+        font-size: 12px;
+        color: {c['muted']};
+    }}
+    QLabel#StatLabel {{
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.7px;
+        color: {c['muted']};
+    }}
+    QLabel#StatValue {{
+        font-size: 24px;
+        font-weight: 800;
+        color: {c['text']};
+    }}
+    QLabel#StatSub {{
+        font-size: 11.5px;
+        color: {c['muted']};
+    }}
+    QLabel#StatusPill {{
+        border-radius: 11px;
+        padding: 4px 10px;
+        font-size: 12px;
+        font-weight: 700;
+        border: 1px solid {c['border']};
+        background-color: {c['surface2']};
+        color: {c['muted']};
+    }}
+    QPushButton {{
+        background-color: {c['surface2']};
+        color: {c['text']};
+        border: 1px solid {c['border']};
+        border-radius: 10px;
+        padding: 8px 14px;
+        font-weight: 600;
+    }}
+    QPushButton:hover {{
+        background-color: {c['surface3']};
+    }}
+    QPushButton:disabled {{
+        color: {c['faint']};
+        background-color: {c['surface']};
+    }}
+    QPushButton#PrimaryBtn {{
+        background-color: {c['primary']};
+        color: {c['primary_text']};
+        border: 1px solid {c['primary']};
+        font-weight: 800;
+        font-size: 14px;
+        padding: 10px 18px;
+        border-radius: 12px;
+    }}
+    QPushButton#PrimaryBtn:hover {{
+        background-color: {c['primary_hover']};
+        border-color: {c['primary_hover']};
+    }}
+    QPushButton#PrimaryBtn:disabled {{
+        background-color: {c['surface2']};
+        color: {c['faint']};
+        border-color: {c['border']};
+    }}
+    QPushButton#DangerBtn {{
+        background-color: transparent;
+        color: {c['danger']};
+        border: 1px solid {c['danger']};
+        font-weight: 700;
+        border-radius: 10px;
+    }}
+    QPushButton#DangerBtn:hover {{
+        background-color: {c['surface2']};
+    }}
+    QPushButton#NavBtn {{
+        text-align: left;
+        padding: 10px 14px;
+        border-radius: 10px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: {c['muted']};
+        font-size: 13.5px;
+        font-weight: 600;
+    }}
+    QPushButton#NavBtn:hover {{
+        background-color: {c['surface2']};
+        color: {c['text']};
+    }}
+    QPushButton#NavBtn:checked {{
+        background-color: {c['surface3']};
+        color: {c['text']};
+        border-left: 4px solid {c['primary']};
+    }}
+    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {{
+        background-color: {c['surface2']};
+        color: {c['text']};
+        border: 1px solid {c['border']};
+        border-radius: 9px;
+        padding: 7px 10px;
+        selection-background-color: {c['primary']};
+        selection-color: {c['primary_text']};
+    }}
+    QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {{
+        border: 1.5px solid {c['primary']};
+    }}
+    QComboBox QAbstractItemView {{
+        background-color: {c['surface2']};
+        color: {c['text']};
+        selection-background-color: {c['primary']};
+        selection-color: {c['primary_text']};
+        border: 1px solid {c['border']};
+    }}
+    QPlainTextEdit#LogView {{
+        background-color: {c['log_bg']};
+        font-family: "Cascadia Code", "Consolas", monospace;
+        font-size: 12px;
+        border-radius: 10px;
+        padding: 10px;
+    }}
+    QScrollArea {{
+        border: none;
+        background: transparent;
+    }}
+    QScrollBar:vertical {{
+        background: transparent;
+        width: 10px;
+        margin: 2px;
+    }}
+    QScrollBar::handle:vertical {{
+        background: {c['surface3']};
+        border-radius: 5px;
+        min-height: 28px;
+    }}
+    QScrollBar::handle:vertical:hover {{
+        background: {c['border']};
+    }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+        height: 0px;
+    }}
+    """
+
+
+class ToggleSwitch(QPushButton):
+    """Pill-style toggle switch matching Clash Rekt Bot's Quick Switches."""
+
+    def __init__(self, checked: bool = False, scheme_key: str = "night", parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self._scheme_key = scheme_key
+        self.setFixedSize(46, 24)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_scheme(self, scheme_key: str) -> None:
+        self._scheme_key = scheme_key
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        c = SCHEMES.get(self._scheme_key, SCHEMES["night"])
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w, h = self.width(), self.height()
+        radius = h / 2.0
+
+        if not self.isEnabled():
+            track_color = QColor(c["surface3"])
+        elif self.isChecked():
+            track_color = QColor(c["primary"])
+        else:
+            track_color = QColor(c["track_off"])
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track_color)
+        p.drawRoundedRect(0, 0, w, h, radius, radius)
+
+        if self.isChecked():
+            p.setPen(QPen(QColor(c["primary_text"]), 1.8))
+            p.drawLine(11, 8, 11, h - 8)
+
+        margin = 3
+        knob_d = h - 2 * margin
+        knob_x = w - knob_d - margin if self.isChecked() else margin
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(c["knob"]))
+        p.drawEllipse(int(knob_x), margin, int(knob_d), int(knob_d))
+        p.end()
+
+
+class EngineSignals(QObject):
+    log_received = Signal(str, str)
+    stats_updated = Signal(object)
+    frame_updated = Signal(object, object)
+    state_changed = Signal(bool, bool)
+    api_test_finished = Signal(bool, str)
+
+
+def _fmt_int(val: Optional[int]) -> str:
+    if val is None:
+        return "—"
+    return f"{val:,}"
+
+
+def _bgr_to_qpixmap(frame_bgr: np.ndarray, max_w: int = 520, max_h: int = 290) -> QPixmap:
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    h, w, ch = rgb.shape
+    qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+    pix = QPixmap.fromImage(qimg)
+    return pix.scaled(
+        max_w,
+        max_h,
+        Qt.AspectRatioMode.KeepAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+
+
+class COCDashboardWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.cfg: Dict[str, Any] = load_config()
+        self.theme_key: str = self.cfg.get("theme", "night")
+        self._logs: List[tuple[str, str]] = []
+        self._switches: List[ToggleSwitch] = []
+        self._switch_pairs: Dict[str, List[ToggleSwitch]] = {}
+        self._lockable_widgets: List[QWidget] = []
+        self._last_stats = SessionStats()
+
+        self.setWindowTitle(f"COC AI Bot v{APP_VERSION} — Google Play Games")
+        self.resize(1180, 760)
+        self.setMinimumSize(980, 660)
+
+        self.signals = EngineSignals()
+        self.signals.log_received.connect(self._on_log)
+        self.signals.stats_updated.connect(self._on_stats)
+        self.signals.frame_updated.connect(self._on_frame)
+        self.signals.state_changed.connect(self._on_state_change)
+        self.signals.api_test_finished.connect(self._on_api_test_result)
+
+        self.engine = BotEngine(
+            on_log=lambda lvl, line: self.signals.log_received.emit(lvl, line),
+            on_stats=lambda st: self.signals.stats_updated.emit(st),
+            on_frame=lambda img, dec: self.signals.frame_updated.emit(img, dec),
+            on_state_change=lambda r, p: self.signals.state_changed.emit(r, p),
+        )
+
+        self._build_ui()
+        self._load_cfg_into_ui()
+        self._apply_theme(self.theme_key)
+
+        self._runtime_timer = QTimer(self)
+        self._runtime_timer.setInterval(1000)
+        self._runtime_timer.timeout.connect(self._tick_runtime)
+        self._runtime_timer.start()
+
+        self._on_log("INFO", f"{time.strftime('%H:%M:%S')} [INFO] COC AI Bot v{APP_VERSION} ready (Google Play Games on PC)")
+        self._on_log("INFO", f"{time.strftime('%H:%M:%S')} [INFO] Configure your OpenAI-compatible API key in 'AI & API', open Clash of Clans, then click Start bot.")
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        main_layout = QHBoxLayout(root)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        main_layout.addWidget(self._build_sidebar())
+
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._wrap_scroll(self._build_dashboard_page()))
+        self.pages.addWidget(self._wrap_scroll(self._build_ai_page()))
+        self.pages.addWidget(self._wrap_scroll(self._build_automation_page()))
+        self.pages.addWidget(self._wrap_scroll(self._build_gpg_page()))
+        self.pages.addWidget(self._build_logs_page())
+        self.pages.addWidget(self._wrap_scroll(self._build_appearance_page()))
+        main_layout.addWidget(self.pages, 1)
+
+        self.nav_buttons[0].setChecked(True)
+        self.pages.setCurrentIndex(0)
+
+    def _wrap_scroll(self, content: QWidget) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        return scroll
+
+    def _build_sidebar(self) -> QFrame:
+        sidebar = QFrame()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(240)
+        lay = QVBoxLayout(sidebar)
+        lay.setContentsMargins(16, 18, 16, 16)
+        lay.setSpacing(8)
+
+        # Brand header
+        brand_lbl = QLabel(
+            '<span style="font-size:21px;font-weight:900;letter-spacing:0.6px;">'
+            'CLASH <span style="color:#FF3B5C;">AI</span><br>'
+            '<span style="color:#FFB938;">BOT</span></span>'
+        )
+        brand_lbl.setTextFormat(Qt.TextFormat.RichText)
+        lay.addWidget(brand_lbl)
+
+        ver_lbl = QLabel(f"v{APP_VERSION} · OpenAI Vision")
+        ver_lbl.setObjectName("PageSubtitle")
+        lay.addWidget(ver_lbl)
+        lay.addSpacing(10)
+
+        # Navigation buttons
+        nav_items = [
+            "⊞  Dashboard",
+            "✦  AI & API",
+            "⚙  Automation",
+            "🎮  Google Play Games",
+            "☰  Logs",
+            "☀  Appearance",
+        ]
+        self.nav_buttons: List[QPushButton] = []
+        for idx, text in enumerate(nav_items):
+            btn = QPushButton(text)
+            btn.setObjectName("NavBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _checked, i=idx: self._switch_page(i))
+            lay.addWidget(btn)
+            self.nav_buttons.append(btn)
+
+        lay.addStretch(1)
+
+        # Bottom status & controls
+        self.sidebar_pill = QLabel("● Idle")
+        self.sidebar_pill.setObjectName("StatusPill")
+        self.sidebar_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        lay.addWidget(self.sidebar_pill)
+
+        self.sidebar_target = QLabel("Google Play Games · Clash of Clans")
+        self.sidebar_target.setObjectName("CardSub")
+        self.sidebar_target.setWordWrap(True)
+        lay.addWidget(self.sidebar_target)
+        lay.addSpacing(4)
+
+        self.sidebar_start_btn = QPushButton("▶  Start bot")
+        self.sidebar_start_btn.setObjectName("PrimaryBtn")
+        self.sidebar_start_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sidebar_start_btn.clicked.connect(self._start_bot)
+        lay.addWidget(self.sidebar_start_btn)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.sidebar_pause_btn = QPushButton("⏸ Pause")
+        self.sidebar_pause_btn.setEnabled(False)
+        self.sidebar_pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sidebar_pause_btn.clicked.connect(self._toggle_pause)
+        row.addWidget(self.sidebar_pause_btn)
+
+        self.sidebar_stop_btn = QPushButton("■ Stop")
+        self.sidebar_stop_btn.setObjectName("DangerBtn")
+        self.sidebar_stop_btn.setEnabled(False)
+        self.sidebar_stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sidebar_stop_btn.clicked.connect(self._stop_bot)
+        row.addWidget(self.sidebar_stop_btn)
+        lay.addLayout(row)
+
+        return sidebar
+
+    def _make_card(self, obj_name: str = "Card") -> QFrame:
+        card = QFrame()
+        card.setObjectName(obj_name)
+        return card
+
+    def _make_stat_card(self, label_text: str, value_text: str, sub_text: str = "", accent: str = "") -> tuple[QFrame, QLabel, QLabel]:
+        card = self._make_card("StatCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(4)
+
+        lbl = QLabel(label_text)
+        lbl.setObjectName("StatLabel")
+        if accent:
+            lbl.setStyleSheet(f"color: {accent};")
+        lay.addWidget(lbl)
+
+        val = QLabel(value_text)
+        val.setObjectName("StatValue")
+        lay.addWidget(val)
+
+        sub = QLabel(sub_text)
+        sub.setObjectName("StatSub")
+        lay.addWidget(sub)
+        return card, val, sub
+
+    def _make_toggle_row(self, key: str, label: str, hint: str = "") -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(10)
+
+        txt_col = QVBoxLayout()
+        txt_col.setSpacing(1)
+        lbl = QLabel(label)
+        lbl.setStyleSheet("font-weight: 600;")
+        txt_col.addWidget(lbl)
+        if hint:
+            h_lbl = QLabel(hint)
+            h_lbl.setObjectName("CardSub")
+            txt_col.addWidget(h_lbl)
+        row.addLayout(txt_col, 1)
+
+        sw = ToggleSwitch(False, self.theme_key)
+        sw.toggled.connect(lambda checked, k=key, s=sw: self._on_switch_toggled(k, checked, s))
+        self._switches.append(sw)
+        self._switch_pairs.setdefault(key, []).append(sw)
+        self._lockable_widgets.append(sw)
+        row.addWidget(sw)
+        return row
+
+    # ------------------------------------------------------------------
+    # Pages
+    # ------------------------------------------------------------------
+    def _build_dashboard_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(28, 22, 28, 28)
+        lay.setSpacing(16)
+
+        title = QLabel("DASHBOARD")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+
+        sub = QLabel("Start the AI bot on Google Play Games for PC and watch it analyze & play live.")
+        sub.setObjectName("PageSubtitle")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        # Hero status banner
+        hero = self._make_card()
+        hlay = QHBoxLayout(hero)
+        hlay.setContentsMargins(20, 18, 20, 18)
+        hcol = QVBoxLayout()
+        hcol.setSpacing(4)
+        self.hero_title = QLabel("The bot is ready.")
+        self.hero_title.setStyleSheet("font-size: 16px; font-weight: 800;")
+        hcol.addWidget(self.hero_title)
+        self.hero_sub = QLabel("Configure your OpenAI-compatible API key in AI & API, open Clash of Clans, and hit Start.")
+        self.hero_sub.setObjectName("CardSub")
+        self.hero_sub.setWordWrap(True)
+        hcol.addWidget(self.hero_sub)
+        hlay.addLayout(hcol, 1)
+
+        self.hero_action_btn = QPushButton("▶  START")
+        self.hero_action_btn.setObjectName("PrimaryBtn")
+        self.hero_action_btn.setMinimumWidth(165)
+        self.hero_action_btn.setMinimumHeight(44)
+        self.hero_action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hero_action_btn.clicked.connect(self._hero_start_or_stop)
+        hlay.addWidget(self.hero_action_btn)
+        lay.addWidget(hero)
+
+        # 6 KPI stat cards (3 x 2)
+        grid = QGridLayout()
+        grid.setSpacing(12)
+
+        c1, self.val_runtime, self.sub_runtime = self._make_stat_card("◷ RUNTIME", "00:00:00", "Session uptime", "#4CC2FF")
+        c2, self.val_cycles, self.sub_cycles = self._make_stat_card("✦ AI CYCLES", "0", "0 ms · 0 tokens", "#FF3B5C")
+        c3, self.val_actions, self.sub_actions = self._make_stat_card("⚡ ACTIONS", "0", "0 dry-run simulated", "#22D39A")
+        c4, self.val_gold, self.sub_gold = self._make_stat_card("● GOLD", "—", "AI vision read", "#FFB938")
+        c5, self.val_elixir, self.sub_elixir = self._make_stat_card("● ELIXIR", "—", "AI vision read", "#D57BFF")
+        c6, self.val_dark, self.sub_dark = self._make_stat_card("● DARK ELIXIR", "—", "Builders free: —", "#4CC2FF")
+
+        grid.addWidget(c1, 0, 0)
+        grid.addWidget(c2, 0, 1)
+        grid.addWidget(c3, 0, 2)
+        grid.addWidget(c4, 1, 0)
+        grid.addWidget(c5, 1, 1)
+        grid.addWidget(c6, 1, 2)
+        for col in range(3):
+            grid.setColumnStretch(col, 1)
+        lay.addLayout(grid)
+
+        # Live AI Vision Card
+        vis_card = self._make_card()
+        vlay = QVBoxLayout(vis_card)
+        vlay.setContentsMargins(18, 16, 18, 16)
+        vlay.setSpacing(10)
+
+        vh = QLabel("✦  Live AI Vision")
+        vh.setObjectName("CardTitle")
+        vlay.addWidget(vh)
+
+        vis_body = QHBoxLayout()
+        vis_body.setSpacing(16)
+
+        self.dash_preview = QLabel("No frame captured yet.\nStart the bot or run Test Capture.")
+        self.dash_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.dash_preview.setMinimumSize(320, 190)
+        self.dash_preview.setMaximumHeight(260)
+        self.dash_preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.dash_preview.setStyleSheet("background-color: #080A14; border-radius: 10px; color: #6E77A3;")
+        vis_body.addWidget(self.dash_preview, 3)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(10)
+
+        self.lbl_screen_state = QLabel("Screen: Idle")
+        self.lbl_screen_state.setStyleSheet("font-size: 14px; font-weight: 700;")
+        info_col.addWidget(self.lbl_screen_state)
+
+        self.lbl_village_state = QLabel("Village: —")
+        self.lbl_village_state.setObjectName("CardSub")
+        info_col.addWidget(self.lbl_village_state)
+
+        obs_box = self._make_card("SubCard")
+        ob_lay = QVBoxLayout(obs_box)
+        ob_lay.setContentsMargins(12, 10, 12, 10)
+        ob_t = QLabel("AI OBSERVATION")
+        ob_t.setObjectName("StatLabel")
+        ob_lay.addWidget(ob_t)
+        self.lbl_observation = QLabel("Waiting to start...")
+        self.lbl_observation.setWordWrap(True)
+        ob_lay.addWidget(self.lbl_observation)
+        info_col.addWidget(obs_box)
+
+        act_box = self._make_card("SubCard")
+        ac_lay = QVBoxLayout(act_box)
+        ac_lay.setContentsMargins(12, 10, 12, 10)
+        ac_t = QLabel("LAST ACTION")
+        ac_t.setObjectName("StatLabel")
+        ac_lay.addWidget(ac_t)
+        self.lbl_last_action = QLabel("—")
+        self.lbl_last_action.setWordWrap(True)
+        ac_lay.addWidget(self.lbl_last_action)
+        info_col.addWidget(act_box)
+        info_col.addStretch(1)
+
+        vis_body.addLayout(info_col, 2)
+        vlay.addLayout(vis_body)
+        lay.addWidget(vis_card)
+
+        # Quick switches card
+        sw_card = self._make_card()
+        slay = QVBoxLayout(sw_card)
+        slay.setContentsMargins(18, 16, 18, 16)
+        slay.setSpacing(12)
+
+        stitle = QLabel("☀  Quick switches")
+        stitle.setObjectName("CardTitle")
+        slay.addWidget(stitle)
+        ssub = QLabel("Everything that spends resources starts OFF. Keep Dry-Run ON to preview AI targets safely.")
+        ssub.setObjectName("CardSub")
+        slay.addWidget(ssub)
+
+        sw_grid = QGridLayout()
+        sw_grid.setHorizontalSpacing(28)
+        sw_grid.setVerticalSpacing(12)
+        quick_items = [
+            ("dry_run", "Observe-Only (Dry-Run)"),
+            ("collect_resources", "Collect resources"),
+            ("dismiss_popups", "Dismiss popups & reloads"),
+            ("claim_rewards", "Claim free rewards"),
+            ("auto_attack", "Auto farming attacks"),
+            ("auto_upgrade", "Auto upgrades (buildings/walls)"),
+            ("builder_base", "Builder Base battles"),
+            ("clan_donations", "Donate to clan requests"),
+        ]
+        for idx, (k, text) in enumerate(quick_items):
+            r, col = divmod(idx, 2)
+            sw_grid.addLayout(self._make_toggle_row(k, text), r, col)
+        slay.addLayout(sw_grid)
+        lay.addWidget(sw_card)
+        lay.addStretch(1)
+        return page
+
+    def _build_ai_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(28, 22, 28, 28)
+        lay.setSpacing(16)
+
+        title = QLabel("AI & OPENAI-COMPATIBLE API")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+        sub = QLabel("Connect any OpenAI-compatible vision model (OpenAI, OpenRouter, Gemini, Groq, Ollama, LM Studio, vLLM).")
+        sub.setObjectName("PageSubtitle")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        card = self._make_card()
+        clay = QGridLayout(card)
+        clay.setContentsMargins(20, 18, 20, 18)
+        clay.setHorizontalSpacing(14)
+        clay.setVerticalSpacing(12)
+        clay.setColumnStretch(1, 1)
+
+        clay.addWidget(QLabel("Provider Preset"), 0, 0)
+        self.cmb_provider = QComboBox()
+        self.cmb_provider.addItems(list(PROVIDER_PRESETS.keys()))
+        self.cmb_provider.currentTextChanged.connect(self._on_provider_changed)
+        self._lockable_widgets.append(self.cmb_provider)
+        clay.addWidget(self.cmb_provider, 0, 1, 1, 2)
+
+        clay.addWidget(QLabel("Base URL"), 1, 0)
+        self.inp_base_url = QLineEdit()
+        self.inp_base_url.setPlaceholderText("https://api.openai.com/v1")
+        self._lockable_widgets.append(self.inp_base_url)
+        clay.addWidget(self.inp_base_url, 1, 1, 1, 2)
+
+        clay.addWidget(QLabel("API Key"), 2, 0)
+        self.inp_api_key = QLineEdit()
+        self.inp_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.inp_api_key.setPlaceholderText("sk-... (saved locally in gitignored config.local.json)")
+        self._lockable_widgets.append(self.inp_api_key)
+        clay.addWidget(self.inp_api_key, 2, 1)
+
+        self.btn_toggle_key = QPushButton("Show")
+        self.btn_toggle_key.setFixedWidth(78)
+        self.btn_toggle_key.clicked.connect(self._toggle_key_visibility)
+        clay.addWidget(self.btn_toggle_key, 2, 2)
+
+        clay.addWidget(QLabel("Vision Model"), 3, 0)
+        self.inp_model = QLineEdit()
+        self.inp_model.setPlaceholderText("gpt-4o-mini / gemini-2.5-flash / qwen2.5vl:7b")
+        self._lockable_widgets.append(self.inp_model)
+        clay.addWidget(self.inp_model, 3, 1, 1, 2)
+
+        # Test + Save row
+        btn_row = QHBoxLayout()
+        self.btn_test_api = QPushButton("⚡ Test Connection")
+        self.btn_test_api.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_test_api.clicked.connect(self._test_api_connection)
+        btn_row.addWidget(self.btn_test_api)
+
+        self.btn_save_ai = QPushButton("Save Settings")
+        self.btn_save_ai.setObjectName("PrimaryBtn")
+        self.btn_save_ai.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_save_ai.clicked.connect(self._save_from_ui)
+        btn_row.addWidget(self.btn_save_ai)
+        btn_row.addStretch(1)
+        clay.addLayout(btn_row, 4, 1, 1, 2)
+
+        self.lbl_api_status = QLabel("")
+        self.lbl_api_status.setObjectName("CardSub")
+        self.lbl_api_status.setWordWrap(True)
+        clay.addWidget(self.lbl_api_status, 5, 1, 1, 2)
+
+        lay.addWidget(card)
+
+        # Tuning card
+        tune = self._make_card()
+        tlay = QGridLayout(tune)
+        tlay.setContentsMargins(20, 18, 20, 18)
+        tlay.setSpacing(12)
+        tlay.setColumnStretch(1, 1)
+        tlay.setColumnStretch(3, 1)
+
+        tlay.addWidget(QLabel("Cycle Interval (s)"), 0, 0)
+        self.spn_interval = QDoubleSpinBox()
+        self.spn_interval.setRange(1.0, 60.0)
+        self.spn_interval.setSingleStep(0.5)
+        self._lockable_widgets.append(self.spn_interval)
+        tlay.addWidget(self.spn_interval, 0, 1)
+
+        tlay.addWidget(QLabel("Max Image Width (px)"), 0, 2)
+        self.spn_img_width = QSpinBox()
+        self.spn_img_width.setRange(512, 1920)
+        self.spn_img_width.setSingleStep(128)
+        self._lockable_widgets.append(self.spn_img_width)
+        tlay.addWidget(self.spn_img_width, 0, 3)
+
+        tlay.addWidget(QLabel("Temperature"), 1, 0)
+        self.spn_temp = QDoubleSpinBox()
+        self.spn_temp.setRange(0.0, 1.0)
+        self.spn_temp.setSingleStep(0.05)
+        self._lockable_widgets.append(self.spn_temp)
+        tlay.addWidget(self.spn_temp, 1, 1)
+
+        tlay.addWidget(QLabel("Timeout (s)"), 1, 2)
+        self.spn_timeout = QDoubleSpinBox()
+        self.spn_timeout.setRange(5.0, 120.0)
+        self.spn_timeout.setSingleStep(5.0)
+        self._lockable_widgets.append(self.spn_timeout)
+        tlay.addWidget(self.spn_timeout, 1, 3)
+
+        tlay.addWidget(QLabel("Custom AI Strategy Instructions"), 2, 0, 1, 4)
+        self.txt_prompt = QPlainTextEdit()
+        self.txt_prompt.setMinimumHeight(96)
+        self._lockable_widgets.append(self.txt_prompt)
+        tlay.addWidget(self.txt_prompt, 3, 0, 1, 4)
+
+        lay.addWidget(tune)
+        lay.addStretch(1)
+        return page
+
+    def _build_automation_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(28, 22, 28, 28)
+        lay.setSpacing(16)
+
+        title = QLabel("AUTOMATION & SAFETY")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+        sub = QLabel("Control exactly what actions the AI model is permitted to perform in your village.")
+        sub.setObjectName("PageSubtitle")
+        lay.addWidget(sub)
+
+        card = self._make_card()
+        clay = QVBoxLayout(card)
+        clay.setContentsMargins(20, 18, 20, 18)
+        clay.setSpacing(12)
+
+        items = [
+            ("dry_run", "Observe-Only (Dry-Run)", "AI reads the screen and draws target crosshairs without clicking."),
+            ("collect_resources", "Collect resources", "Empty gold mines, elixir collectors, dark elixir drills, and loot cart."),
+            ("dismiss_popups", "Dismiss popups & reloads", "Close idle prompts, news dialogs, and reload notices."),
+            ("claim_rewards", "Claim free rewards", "Claim unlocked free event/season rewards (never spends gems)."),
+            ("auto_attack", "Auto farming attacks", "Search for multiplayer bases and deploy troops."),
+            ("auto_upgrade", "Auto upgrades", "Upgrade suggested buildings or walls with gold/elixir."),
+            ("builder_base", "Builder Base", "Switch to Builder Base to collect resources or battle."),
+            ("clan_donations", "Clan requests & donations", "Open clan chat to donate or request troops."),
+            ("focus_before_click", "Focus window before clicking", "Bring Google Play Games window to foreground before mouse input."),
+            ("corner_failsafe", "Top-left corner failsafe", "Immediately stop the bot if you move your mouse to (0, 0)."),
+        ]
+        for key, label, hint in items:
+            clay.addLayout(self._make_toggle_row(key, label, hint))
+
+        lay.addWidget(card)
+
+        limits = self._make_card()
+        llay = QGridLayout(limits)
+        llay.setContentsMargins(20, 18, 20, 18)
+        llay.setSpacing(12)
+        llay.setColumnStretch(1, 1)
+        llay.setColumnStretch(3, 1)
+
+        llay.addWidget(QLabel("Post-Action Delay (s)"), 0, 0)
+        self.spn_action_delay = QDoubleSpinBox()
+        self.spn_action_delay.setRange(0.1, 5.0)
+        self.spn_action_delay.setSingleStep(0.1)
+        self._lockable_widgets.append(self.spn_action_delay)
+        llay.addWidget(self.spn_action_delay, 0, 1)
+
+        llay.addWidget(QLabel("Max Actions / Session (0 = unlimited)"), 0, 2)
+        self.spn_max_actions = QSpinBox()
+        self.spn_max_actions.setRange(0, 10000)
+        self._lockable_widgets.append(self.spn_max_actions)
+        llay.addWidget(self.spn_max_actions, 0, 3)
+
+        save_btn = QPushButton("Save Automation Settings")
+        save_btn.setObjectName("PrimaryBtn")
+        save_btn.clicked.connect(self._save_from_ui)
+        llay.addWidget(save_btn, 1, 0, 1, 2)
+
+        lay.addWidget(limits)
+        lay.addStretch(1)
+        return page
+
+    def _build_gpg_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(28, 22, 28, 28)
+        lay.setSpacing(16)
+
+        title = QLabel("GOOGLE PLAY GAMES ON PC")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+        sub = QLabel("Direct Windows capture for Clash of Clans on Google Play Games — no Android emulator or ADB needed.")
+        sub.setObjectName("PageSubtitle")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        card = self._make_card()
+        clay = QGridLayout(card)
+        clay.setContentsMargins(20, 18, 20, 18)
+        clay.setSpacing(12)
+        clay.setColumnStretch(1, 1)
+
+        clay.addWidget(QLabel("Game Window Title"), 0, 0)
+        self.inp_window_title = QLineEdit()
+        self.inp_window_title.setPlaceholderText("Clash of Clans")
+        self._lockable_widgets.append(self.inp_window_title)
+        clay.addWidget(self.inp_window_title, 0, 1)
+
+        clay.addWidget(QLabel("Expected Village Name"), 1, 0)
+        self.inp_village_name = QLineEdit()
+        self.inp_village_name.setPlaceholderText("-DEAN-")
+        self._lockable_widgets.append(self.inp_village_name)
+        clay.addWidget(self.inp_village_name, 1, 1)
+
+        row = QHBoxLayout()
+        btn_detect = QPushButton("🔍 Detect Window")
+        btn_detect.clicked.connect(self._detect_gpg_window)
+        row.addWidget(btn_detect)
+
+        btn_cap = QPushButton("📸 Test Screen Capture")
+        btn_cap.setObjectName("PrimaryBtn")
+        btn_cap.clicked.connect(self._test_gpg_capture)
+        row.addWidget(btn_cap)
+
+        btn_save = QPushButton("Save")
+        btn_save.clicked.connect(self._save_from_ui)
+        row.addWidget(btn_save)
+        row.addStretch(1)
+        clay.addLayout(row, 2, 1)
+
+        self.lbl_gpg_status = QLabel("Click 'Detect Window' or 'Test Screen Capture' while Clash of Clans is open.")
+        self.lbl_gpg_status.setObjectName("CardSub")
+        self.lbl_gpg_status.setWordWrap(True)
+        clay.addWidget(self.lbl_gpg_status, 3, 0, 1, 2)
+
+        lay.addWidget(card)
+
+        prev_card = self._make_card()
+        play = QVBoxLayout(prev_card)
+        play.setContentsMargins(18, 16, 18, 16)
+        play.addWidget(QLabel("Capture Preview"))
+        self.gpg_preview = QLabel("No screenshot captured yet.")
+        self.gpg_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gpg_preview.setMinimumHeight(300)
+        self.gpg_preview.setStyleSheet("background-color: #080A14; border-radius: 10px; color: #6E77A3;")
+        play.addWidget(self.gpg_preview)
+        lay.addWidget(prev_card)
+        lay.addStretch(1)
+        return page
+
+    def _build_logs_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(28, 22, 28, 22)
+        lay.setSpacing(12)
+
+        title = QLabel("LOGS")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+        sub = QLabel("Everything the AI bot sees and does, live. Each session is also saved to the logs folder.")
+        sub.setObjectName("PageSubtitle")
+        lay.addWidget(sub)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.cmb_log_filter = QComboBox()
+        self.cmb_log_filter.addItems(["All logs", "Important only", "AI decisions", "Actions only"])
+        self.cmb_log_filter.setFixedWidth(160)
+        self.cmb_log_filter.currentIndexChanged.connect(self._refresh_log_view)
+        bar.addWidget(self.cmb_log_filter)
+
+        self.inp_log_search = QLineEdit()
+        self.inp_log_search.setPlaceholderText("Search the log...")
+        self.inp_log_search.textChanged.connect(self._refresh_log_view)
+        bar.addWidget(self.inp_log_search, 1)
+
+        btn_copy = QPushButton("Copy")
+        btn_copy.clicked.connect(self._copy_logs)
+        bar.addWidget(btn_copy)
+
+        btn_clear = QPushButton("Clear")
+        btn_clear.clicked.connect(self._clear_logs)
+        bar.addWidget(btn_clear)
+
+        btn_open = QPushButton("Open log folder")
+        btn_open.clicked.connect(self._open_log_folder)
+        bar.addWidget(btn_open)
+        lay.addLayout(bar)
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setObjectName("LogView")
+        self.log_view.setReadOnly(True)
+        lay.addWidget(self.log_view, 1)
+        return page
+
+    def _build_appearance_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(28, 22, 28, 28)
+        lay.setSpacing(16)
+
+        title = QLabel("APPEARANCE")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+        sub = QLabel("Switch between Clash Rekt Bot-inspired color themes.")
+        sub.setObjectName("PageSubtitle")
+        lay.addWidget(sub)
+
+        card = self._make_card()
+        row = QHBoxLayout(card)
+        row.setContentsMargins(20, 20, 20, 20)
+        row.setSpacing(14)
+
+        for key in ("night", "day", "contrast"):
+            scheme = SCHEMES[key]
+            btn = QPushButton(f"{scheme['name']}\n({key.title()})")
+            btn.setMinimumHeight(80)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _checked, k=key: self._select_theme(k))
+            row.addWidget(btn)
+
+        lay.addWidget(card)
+        lay.addStretch(1)
+        return page
+
+    # ------------------------------------------------------------------
+    # State & Config Binding
+    # ------------------------------------------------------------------
+    def _switch_page(self, index: int) -> None:
+        self.pages.setCurrentIndex(index)
+        for i, btn in enumerate(self.nav_buttons):
+            btn.setChecked(i == index)
+
+    def _apply_theme(self, key: str) -> None:
+        self.theme_key = key if key in SCHEMES else "night"
+        self.setStyleSheet(build_stylesheet(self.theme_key))
+        for sw in self._switches:
+            sw.set_scheme(self.theme_key)
+        self._update_status_pill(self.engine.is_running, self.engine.is_paused)
+
+    def _select_theme(self, key: str) -> None:
+        self.cfg["theme"] = key
+        self._apply_theme(key)
+        save_config(self.cfg)
+
+    def _load_cfg_into_ui(self) -> None:
+        ai = self.cfg.get("ai", {})
+        auto = self.cfg.get("automation", {})
+
+        provider = ai.get("provider", "OpenAI")
+        idx = self.cmb_provider.findText(provider)
+        self.cmb_provider.blockSignals(True)
+        self.cmb_provider.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cmb_provider.blockSignals(False)
+
+        self.inp_base_url.setText(ai.get("base_url", "https://api.openai.com/v1"))
+        self.inp_api_key.setText(ai.get("api_key", ""))
+        self.inp_model.setText(ai.get("model", "gpt-4o-mini"))
+        self.spn_interval.setValue(float(ai.get("cycle_interval_sec", 4.0)))
+        self.spn_img_width.setValue(int(ai.get("image_max_width", 1280)))
+        self.spn_temp.setValue(float(ai.get("temperature", 0.2)))
+        self.spn_timeout.setValue(float(ai.get("timeout_sec", 30.0)))
+        self.txt_prompt.setPlainText(ai.get("custom_instructions", ""))
+
+        self.inp_window_title.setText(self.cfg.get("window_title", "Clash of Clans"))
+        self.inp_village_name.setText(self.cfg.get("village_name", "-DEAN-"))
+        self.spn_action_delay.setValue(float(auto.get("action_delay_sec", 0.4)))
+        self.spn_max_actions.setValue(int(auto.get("max_actions_per_session", 0)))
+
+        for key, switches in self._switch_pairs.items():
+            val = bool(auto.get(key, False))
+            for sw in switches:
+                sw.blockSignals(True)
+                sw.setChecked(val)
+                sw.blockSignals(False)
+
+        self.sidebar_target.setText(f"Google Play Games · {self.cfg.get('window_title', 'Clash of Clans')}")
+
+    def _collect_cfg_from_ui(self) -> Dict[str, Any]:
+        self.cfg["window_title"] = self.inp_window_title.text().strip() or "Clash of Clans"
+        self.cfg["village_name"] = self.inp_village_name.text().strip()
+        self.cfg["theme"] = self.theme_key
+
+        ai = self.cfg.setdefault("ai", {})
+        ai["provider"] = self.cmb_provider.currentText()
+        ai["base_url"] = self.inp_base_url.text().strip() or "https://api.openai.com/v1"
+        ai["api_key"] = self.inp_api_key.text().strip()
+        ai["model"] = self.inp_model.text().strip() or "gpt-4o-mini"
+        ai["cycle_interval_sec"] = float(self.spn_interval.value())
+        ai["image_max_width"] = int(self.spn_img_width.value())
+        ai["temperature"] = float(self.spn_temp.value())
+        ai["timeout_sec"] = float(self.spn_timeout.value())
+        ai["custom_instructions"] = self.txt_prompt.toPlainText().strip()
+
+        auto = self.cfg.setdefault("automation", {})
+        for key, switches in self._switch_pairs.items():
+            if switches:
+                auto[key] = bool(switches[0].isChecked())
+        auto["action_delay_sec"] = float(self.spn_action_delay.value())
+        auto["max_actions_per_session"] = int(self.spn_max_actions.value())
+
+        self.sidebar_target.setText(f"Google Play Games · {self.cfg['window_title']}")
+        return self.cfg
+
+    def _save_from_ui(self) -> None:
+        cfg = self._collect_cfg_from_ui()
+        save_config(cfg)
+        self.lbl_api_status.setText("Saved settings to config.local.json.")
+        self._on_log("INFO", f"{time.strftime('%H:%M:%S')} [INFO] Settings saved.")
+
+    def _on_switch_toggled(self, key: str, checked: bool, source: ToggleSwitch) -> None:
+        for sw in self._switch_pairs.get(key, []):
+            if sw is not source:
+                sw.blockSignals(True)
+                sw.setChecked(checked)
+                sw.blockSignals(False)
+        self.cfg.setdefault("automation", {})[key] = checked
+        save_config(self.cfg)
+
+    def _on_provider_changed(self, name: str) -> None:
+        preset = PROVIDER_PRESETS.get(name)
+        if preset and name != "Custom":
+            self.inp_base_url.setText(preset["base_url"])
+            self.inp_model.setText(preset["model"])
+
+    def _toggle_key_visibility(self) -> None:
+        if self.inp_api_key.echoMode() == QLineEdit.EchoMode.Password:
+            self.inp_api_key.setEchoMode(QLineEdit.EchoMode.Normal)
+            self.btn_toggle_key.setText("Hide")
+        else:
+            self.inp_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+            self.btn_toggle_key.setText("Show")
+
+    # ------------------------------------------------------------------
+    # Actions: Start / Pause / Stop / Test
+    # ------------------------------------------------------------------
+    def _hero_start_or_stop(self) -> None:
+        if self.engine.is_running:
+            self._stop_bot()
+        else:
+            self._start_bot()
+
+    def _start_bot(self) -> None:
+        cfg = self._collect_cfg_from_ui()
+        save_config(cfg)
+
+        base_url = cfg["ai"]["base_url"]
+        api_key = cfg["ai"]["api_key"]
+        if not api_key and "localhost" not in base_url and "127.0.0.1" not in base_url:
+            QMessageBox.warning(
+                self,
+                "API Key Required",
+                "Enter your OpenAI-compatible API key in the 'AI & API' tab first\n"
+                "(or choose Ollama / LM Studio for a local model).",
+            )
+            self._switch_page(1)
+            return
+
+        self.engine.start(cfg)
+
+    def _toggle_pause(self) -> None:
+        self.engine.pause_toggle()
+
+    def _stop_bot(self) -> None:
+        self.engine.stop()
+
+    def _test_api_connection(self) -> None:
+        cfg = self._collect_cfg_from_ui()
+        save_config(cfg)
+        self.btn_test_api.setEnabled(False)
+        self.lbl_api_status.setText("Testing OpenAI-compatible API connection...")
+
+        def worker():
+            client = OpenAIVisionClient(
+                base_url=cfg["ai"]["base_url"],
+                api_key=cfg["ai"]["api_key"],
+                model=cfg["ai"]["model"],
+                timeout=cfg["ai"]["timeout_sec"],
+            )
+            ok, msg = client.test_connection()
+            self.signals.api_test_finished.emit(ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_api_test_result(self, ok: bool, msg: str) -> None:
+        self.btn_test_api.setEnabled(True)
+        c = SCHEMES.get(self.theme_key, SCHEMES["night"])
+        color = c["success"] if ok else c["danger"]
+        self.lbl_api_status.setStyleSheet(f"color: {color}; font-weight: 600;")
+        self.lbl_api_status.setText(msg)
+        self._on_log("INFO" if ok else "ERROR", f"{time.strftime('%H:%M:%S')} [{'OK' if ok else 'ERROR'}] {msg}")
+
+    def _detect_gpg_window(self) -> None:
+        title = self.inp_window_title.text().strip() or "Clash of Clans"
+        info = find_game_window(title)
+        c = SCHEMES.get(self.theme_key, SCHEMES["night"])
+        if info:
+            self.lbl_gpg_status.setStyleSheet(f"color: {c['success']}; font-weight: 600;")
+            self.lbl_gpg_status.setText(
+                f"Detected '{info.title}' ({info.process_name}) — client area {info.width}x{info.height} "
+                f"at ({info.client_x}, {info.client_y})."
+            )
+        else:
+            self.lbl_gpg_status.setStyleSheet(f"color: {c['danger']}; font-weight: 600;")
+            self.lbl_gpg_status.setText(
+                f"Window '{title}' not found. Open Clash of Clans in Google Play Games on PC and try again."
+            )
+
+    def _test_gpg_capture(self) -> None:
+        title = self.inp_window_title.text().strip() or "Clash of Clans"
+        frame, info, status = capture_window(title)
+        c = SCHEMES.get(self.theme_key, SCHEMES["night"])
+        if frame is not None and info is not None:
+            pix = _bgr_to_qpixmap(frame, 680, 360)
+            self.gpg_preview.setPixmap(pix)
+            self.dash_preview.setPixmap(_bgr_to_qpixmap(frame, 480, 260))
+            self.lbl_gpg_status.setStyleSheet(f"color: {c['success']}; font-weight: 600;")
+            self.lbl_gpg_status.setText(
+                f"Captured '{info.title}' via {status} ({frame.shape[1]}x{frame.shape[0]})."
+            )
+        else:
+            self.lbl_gpg_status.setStyleSheet(f"color: {c['danger']}; font-weight: 600;")
+            self.lbl_gpg_status.setText(f"Capture failed: {status}")
+
+    # ------------------------------------------------------------------
+    # Engine Signal Handlers
+    # ------------------------------------------------------------------
+    def _update_status_pill(self, running: bool, paused: bool) -> None:
+        c = SCHEMES.get(self.theme_key, SCHEMES["night"])
+        if running and paused:
+            self.sidebar_pill.setText("● Paused")
+            self.sidebar_pill.setStyleSheet(
+                f"border-radius:11px; padding:4px 10px; font-weight:700; "
+                f"border:1px solid {c['warning']}; color:{c['warning']}; background:{c['surface2']};"
+            )
+        elif running:
+            self.sidebar_pill.setText("● Running")
+            self.sidebar_pill.setStyleSheet(
+                f"border-radius:11px; padding:4px 10px; font-weight:700; "
+                f"border:1px solid {c['success']}; color:{c['success']}; background:{c['surface2']};"
+            )
+        else:
+            self.sidebar_pill.setText("● Idle")
+            self.sidebar_pill.setStyleSheet(
+                f"border-radius:11px; padding:4px 10px; font-weight:700; "
+                f"border:1px solid {c['border']}; color:{c['muted']}; background:{c['surface2']};"
+            )
+
+    def _on_state_change(self, running: bool, paused: bool) -> None:
+        self._update_status_pill(running, paused)
+        self.sidebar_start_btn.setEnabled(not running)
+        self.sidebar_pause_btn.setEnabled(running)
+        self.sidebar_stop_btn.setEnabled(running)
+        self.sidebar_pause_btn.setText("▶ Resume" if paused else "⏸ Pause")
+
+        for w in self._lockable_widgets:
+            w.setEnabled(not running)
+
+        if running and paused:
+            self.hero_title.setText("The bot is paused.")
+            self.hero_sub.setText("Click Resume in the sidebar to continue AI vision cycles, or Stop to unlock settings.")
+            self.hero_action_btn.setText("■  STOP")
+        elif running:
+            mode = "Dry-Run (Observe-Only)" if self.cfg.get("automation", {}).get("dry_run", True) else "Live Control"
+            self.hero_title.setText("The bot is playing.")
+            self.hero_sub.setText(f"Mode: {mode} · Settings are locked while running. Stop the bot to change them.")
+            self.hero_action_btn.setText("■  STOP")
+        else:
+            self.hero_title.setText("The bot is ready.")
+            self.hero_sub.setText("Press Start to run AI vision on Google Play Games for PC.")
+            self.hero_action_btn.setText("▶  START")
+
+    def _on_stats(self, st: SessionStats) -> None:
+        self._last_stats = st
+        self.val_cycles.setText(f"{st.cycles:,}")
+        self.sub_cycles.setText(f"{st.last_latency_ms} ms · {st.total_tokens:,} tokens")
+        self.val_actions.setText(f"{st.actions_executed:,}")
+        self.sub_actions.setText(f"{st.actions_simulated:,} dry-run · {st.errors} errors")
+        self.val_gold.setText(_fmt_int(st.gold))
+        self.val_elixir.setText(_fmt_int(st.elixir))
+        self.val_dark.setText(_fmt_int(st.dark_elixir))
+        self.sub_dark.setText(f"Builders free: {st.builders_free if st.builders_free is not None else '—'}")
+        self.lbl_screen_state.setText(f"Screen: {st.screen_state}")
+        self.lbl_village_state.setText(
+            f"Village: {st.village_name or self.cfg.get('village_name', '—')} · Capture: {st.capture_method}"
+        )
+        self.lbl_observation.setText(st.last_observation)
+        self.lbl_last_action.setText(st.last_action_text)
+
+    def _on_frame(self, frame_bgr: np.ndarray, _decision) -> None:
+        self.dash_preview.setPixmap(_bgr_to_qpixmap(frame_bgr, 480, 260))
+
+    def _tick_runtime(self) -> None:
+        if self.engine.is_running and self._last_stats.started_at > 0:
+            elapsed = max(0, int(time.time() - self._last_stats.started_at))
+            hrs, rem = divmod(elapsed, 3600)
+            mins, secs = divmod(rem, 60)
+            self.val_runtime.setText(f"{hrs:02d}:{mins:02d}:{secs:02d}")
+
+    # ------------------------------------------------------------------
+    # Logs
+    # ------------------------------------------------------------------
+    def _on_log(self, level: str, line: str) -> None:
+        self._logs.append((level.upper(), line))
+        if len(self._logs) > 2000:
+            self._logs = self._logs[-2000:]
+        if self._passes_log_filter(level.upper(), line):
+            self.log_view.appendPlainText(line)
+
+    def _passes_log_filter(self, level: str, line: str) -> bool:
+        mode = self.cmb_log_filter.currentText()
+        if mode == "Important only" and level not in ("WARN", "ERROR", "ACTION", "INFO"):
+            return False
+        if mode == "AI decisions" and level != "AI":
+            return False
+        if mode == "Actions only" and level != "ACTION":
+            return False
+        query = self.inp_log_search.text().strip().lower()
+        if query and query not in line.lower():
+            return False
+        return True
+
+    def _refresh_log_view(self) -> None:
+        lines = [line for lvl, line in self._logs if self._passes_log_filter(lvl, line)]
+        self.log_view.setPlainText("\n".join(lines))
+
+    def _copy_logs(self) -> None:
+        QApplication.clipboard().setText(self.log_view.toPlainText())
+
+    def _clear_logs(self) -> None:
+        self._logs.clear()
+        self.log_view.clear()
+
+    def _open_log_folder(self) -> None:
+        os.makedirs(LOGS_DIR, exist_ok=True)
+        subprocess.Popen(["explorer", LOGS_DIR])
+
+    def closeEvent(self, event) -> None:
+        self.engine.stop()
+        super().closeEvent(event)
+
+
+def launch_dashboard() -> int:
+    app = QApplication.instance() or QApplication(sys.argv)
+    win = COCDashboardWindow()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(launch_dashboard())

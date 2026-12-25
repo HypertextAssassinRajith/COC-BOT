@@ -1,2 +1,5 @@
-/.claude
-/home_ui.png
+__pycache__/
+*.pyc
+config.local.json
+logs/
+.env
