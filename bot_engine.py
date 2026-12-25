@@ -28,6 +28,13 @@ from capture import (
     scroll_norm,
     zoom_out_village,
 )
+from discord_notifier import (
+    COLOR_DANGER,
+    COLOR_INFO,
+    COLOR_SUCCESS,
+    COLOR_WARNING,
+    DiscordNotifier,
+)
 
 LOGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
@@ -237,6 +244,8 @@ class BotEngine:
         self.stats = SessionStats()
         self._log_file_path: Optional[str] = None
         self._last_bot_cursor: Optional[Tuple[int, int]] = None
+        self._last_frame: Optional[np.ndarray] = None
+        self.notifier = DiscordNotifier()
 
     @property
     def is_running(self) -> bool:
@@ -249,6 +258,61 @@ class BotEngine:
     def update_config(self, cfg: Dict[str, Any]) -> None:
         with self._cfg_lock:
             self._cfg = copy.deepcopy(cfg)
+            self.notifier.update_config(self._cfg.get("discord", {}))
+
+    def get_last_frame(self) -> Optional[np.ndarray]:
+        return self._last_frame.copy() if self._last_frame is not None else None
+
+    def _notify_discord(
+        self,
+        event_key: str,
+        title: str,
+        description: str = "",
+        color: int = COLOR_INFO,
+        fields: Optional[List[Tuple[str, str, bool]]] = None,
+        frame_bgr: Optional[np.ndarray] = None,
+    ) -> None:
+        cfg = self._get_config()
+        d_cfg = cfg.get("discord", {})
+        if not d_cfg.get("enabled", False):
+            return
+        if event_key and not d_cfg.get(event_key, True):
+            return
+        self.notifier.update_config(d_cfg)
+        self.notifier.send_embed_async(
+            title=title,
+            description=description,
+            color=color,
+            fields=fields,
+            frame_bgr=frame_bgr,
+            on_error=lambda err: self._emit_log("WARN", err),
+        )
+
+    def _summary_fields(self) -> List[Tuple[str, str, bool]]:
+        st = self.stats
+        elapsed = max(0, int(time.time() - st.started_at)) if st.started_at > 0 else 0
+        hrs, rem = divmod(elapsed, 3600)
+        mins, secs = divmod(rem, 60)
+        elapsed_hr = max(1.0 / 3600.0, elapsed / 3600.0)
+        gold_txt = f"{st.gold:,}" if st.gold is not None else "—"
+        if st.gold_gained > 0:
+            gold_txt += f" (+{st.gold_gained:,} | {int(st.gold_gained / elapsed_hr):,}/hr)"
+        elix_txt = f"{st.elixir:,}" if st.elixir is not None else "—"
+        if st.elixir_gained > 0:
+            elix_txt += f" (+{st.elixir_gained:,} | {int(st.elixir_gained / elapsed_hr):,}/hr)"
+        de_txt = f"{st.dark_elixir:,}" if st.dark_elixir is not None else "—"
+        if st.dark_elixir_gained > 0:
+            de_txt += f" (+{st.dark_elixir_gained:,})"
+        return [
+            ("Runtime", f"{hrs:02d}:{mins:02d}:{secs:02d}", True),
+            ("AI Cycles", f"{st.cycles} ({st.calls_saved} saved · ${st.estimated_cost_usd:.4f})", True),
+            ("Actions", f"{st.actions_executed} live / {st.actions_simulated} dry-run", True),
+            ("Gold", gold_txt, True),
+            ("Elixir", elix_txt, True),
+            ("Dark Elixir", de_txt, True),
+            ("Stars (0★/1★/2★/3★)", f"{st.stars_0} / {st.stars_1} / {st.stars_2} / {st.stars_3}", True),
+            ("Screen", st.screen_state, True),
+        ]
 
     def _get_config(self) -> Dict[str, Any]:
         with self._cfg_lock:
@@ -359,12 +423,14 @@ class BotEngine:
 
         did_startup_zoom = False
         self._last_bot_cursor = None
+        self._last_frame = None
         last_fp: Optional[np.ndarray] = None
         last_was_idle_wait = False
         consecutive_skips = 0
         last_sig: Optional[tuple] = None
         stuck_repeat_count = 0
         consecutive_next_skips = 0
+        consecutive_ai_errors = 0
         was_in_battle = False
         current_battle_max_stars = 0
         prev_home_gold: Optional[int] = None
@@ -373,6 +439,20 @@ class BotEngine:
 
         sched0 = cfg.get("schedule", {})
         next_break_at = self._compute_next_break_time(sched0)
+        last_summary_at = time.time()
+
+        mode_label = "Dry-Run (Observe-Only)" if cfg.get("automation", {}).get("dry_run", True) else "Live Control"
+        self._notify_discord(
+            "notify_start_stop",
+            "COC AI Bot Started",
+            f"Running **{model}** on Google Play Games for PC.",
+            color=COLOR_SUCCESS,
+            fields=[
+                ("Mode", mode_label, True),
+                ("Village", cfg.get("village_name", "—") or "—", True),
+                ("Grid / Batch", f"{ai_cfg.get('coordinate_grid', True)} / max {ai_cfg.get('max_batch_actions', 8)}", True),
+            ],
+        )
 
         try:
             while not self._stop_event.is_set():
@@ -386,12 +466,32 @@ class BotEngine:
                 atk_cfg = cfg.get("attack", {})
                 rec_cfg = cfg.get("recovery", {})
                 sched_cfg = cfg.get("schedule", {})
+                disc_cfg = cfg.get("discord", {})
                 window_title = cfg.get("window_title", "Clash of Clans")
                 interval = max(1.0, float(ai_cfg.get("cycle_interval_sec", 4.0)))
                 max_actions = int(auto_cfg.get("max_actions_per_session", 0))
 
+                # Periodic Discord session summary
+                sum_min = int(disc_cfg.get("summary_interval_min", 30))
+                if sum_min > 0 and (time.time() - last_summary_at) >= sum_min * 60:
+                    last_summary_at = time.time()
+                    self._notify_discord(
+                        "",
+                        "Periodic Session Summary",
+                        f"Status: **{self.stats.screen_state}** — {self.stats.last_observation}",
+                        color=COLOR_INFO,
+                        fields=self._summary_fields(),
+                        frame_bgr=self._last_frame,
+                    )
+
                 if auto_cfg.get("corner_failsafe", True) and check_corner_failsafe():
                     self._emit_log("WARN", "Failsafe triggered (mouse in top-left corner). Stopping bot.")
+                    self._notify_discord(
+                        "notify_errors",
+                        "Emergency Failsafe Triggered",
+                        "Mouse reached top-left corner `(0, 0)`. Bot stopped safely.",
+                        color=COLOR_DANGER,
+                    )
                     break
 
                 # Session runtime auto-stop limit
@@ -509,10 +609,19 @@ class BotEngine:
 
                 try:
                     decision = client.analyze_screen(frame, cfg, self.stats.recent_history)
+                    consecutive_ai_errors = 0
                 except Exception as exc:
                     self.stats.errors += 1
+                    consecutive_ai_errors += 1
                     self.stats.last_observation = f"AI error: {exc}"
                     self._emit_log("ERROR", f"AI request failed: {exc}")
+                    if consecutive_ai_errors in (3, 10):
+                        self._notify_discord(
+                            "notify_errors",
+                            f"AI API Error Alert ({consecutive_ai_errors} in a row)",
+                            f"```{str(exc)[:600]}```",
+                            color=COLOR_DANGER,
+                        )
                     self._emit_stats()
                     self._sleep_interruptible(interval)
                     continue
@@ -563,12 +672,30 @@ class BotEngine:
                     self.stats.last_enemy_loot = f"G:{eg} E:{ee} DE:{ed}"
                 self.stats.last_observation = decision.observation or "-"
 
+                annotated = annotate_preview(
+                    frame,
+                    decision,
+                    show_grid=bool(ai_cfg.get("coordinate_grid", True)),
+                    grid_divisions=int(ai_cfg.get("grid_divisions", 10)),
+                )
+                self._last_frame = annotated
+                if self.on_frame:
+                    self.on_frame(annotated, decision)
+
                 # Track battle / Stars per attack / Next-base skip telemetry
                 if decision.screen == "battle":
                     if not was_in_battle:
                         self.stats.attacks_started += 1
                         was_in_battle = True
                         current_battle_max_stars = 0
+                        self._notify_discord(
+                            "notify_battles",
+                            f"Attack Started (#{self.stats.attacks_started})",
+                            decision.observation or "Deploying army in multiplayer battle.",
+                            color=COLOR_WARNING,
+                            fields=[("Enemy Loot", self.stats.last_enemy_loot or "—", True)],
+                            frame_bgr=annotated,
+                        )
                     if decision.battle_stars is not None:
                         current_battle_max_stars = max(
                             current_battle_max_stars,
@@ -589,6 +716,17 @@ class BotEngine:
                             "INFO",
                             f"Battle finished: recorded {current_battle_max_stars} star(s).",
                         )
+                        self._notify_discord(
+                            "notify_battles",
+                            f"Battle Finished — {current_battle_max_stars}★",
+                            f"Recorded **{current_battle_max_stars} star(s)** on attack #{self.stats.attacks_started}.",
+                            color=COLOR_SUCCESS if current_battle_max_stars > 0 else COLOR_WARNING,
+                            fields=[
+                                ("Session Stars (0/1/2/3)", f"{self.stats.stars_0} / {self.stats.stars_1} / {self.stats.stars_2} / {self.stats.stars_3}", True),
+                                ("Enemy Loot Seen", self.stats.last_enemy_loot or "—", True),
+                            ],
+                            frame_bgr=annotated,
+                        )
                         was_in_battle = False
                         current_battle_max_stars = 0
 
@@ -606,15 +744,6 @@ class BotEngine:
                             f"[LIMIT] Skipped {consecutive_next_skips} bases in a row — click End Battle / Return Home now."
                         )
                         consecutive_next_skips = 0
-
-                annotated = annotate_preview(
-                    frame,
-                    decision,
-                    show_grid=bool(ai_cfg.get("coordinate_grid", True)),
-                    grid_divisions=int(ai_cfg.get("grid_divisions", 10)),
-                )
-                if self.on_frame:
-                    self.on_frame(annotated, decision)
 
                 batch_summary = " -> ".join(
                     f"{i}. {a.type}({a.category})" for i, a in enumerate(decision.actions, start=1)
@@ -662,6 +791,13 @@ class BotEngine:
                     break
                 self._sleep_interruptible(interval)
         finally:
+            self._notify_discord(
+                "notify_start_stop",
+                "COC AI Bot Stopped",
+                "Session ended. Summary below:",
+                color=COLOR_INFO,
+                fields=self._summary_fields(),
+            )
             self.stats.running = False
             self.stats.paused = False
             self.stats.screen_state = "Idle"
@@ -916,6 +1052,13 @@ class BotEngine:
         summary = ", ".join(steps_done) if steps_done else "history hint"
         self.stats.last_action_text = f"Recovery #{self.stats.recoveries}: {summary}"
         self._emit_log("ACTION", f"Recovery #{self.stats.recoveries} completed ({summary}).")
+        self._notify_discord(
+            "notify_errors",
+            f"Stuck-Loop Recovery #{self.stats.recoveries}",
+            f"Repeated `{stuck_act.type}` had no effect (`{stuck_act.reason}`). Ran: **{summary}**.",
+            color=COLOR_WARNING,
+            frame_bgr=self._last_frame,
+        )
         self.stats.recent_history.append(
             f"[STUCK RECOVERY] Previous '{stuck_act.type}' at ({stuck_act.x_norm}, {stuck_act.y_norm}) "
             f"had no effect ({stuck_act.reason}). Do NOT repeat that spot — try a different target, dismiss overlay, or wait."
@@ -937,6 +1080,12 @@ class BotEngine:
         dur = max(30, int(round(base_sec * random.uniform(1.0 - jitter_pct, 1.0 + jitter_pct))))
         self.stats.on_break = True
         self._emit_log("INFO", f"Scheduled break started ({dur // 60}m {dur % 60}s) — AI calls paused.")
+        self._notify_discord(
+            "notify_breaks",
+            "Scheduled Break Started",
+            f"Pausing AI calls for **{dur // 60}m {dur % 60}s**.",
+            color=COLOR_INFO,
+        )
         end_at = time.time() + dur
         while time.time() < end_at and not self._stop_event.is_set():
             rem = max(0, int(end_at - time.time()))
@@ -950,6 +1099,12 @@ class BotEngine:
         self.stats.break_remaining_sec = 0
         if not self._stop_event.is_set():
             self._emit_log("INFO", "Scheduled break finished — resuming bot.")
+            self._notify_discord(
+                "notify_breaks",
+                "Break Finished — Resuming",
+                "Bot is back online and resuming AI vision cycles.",
+                color=COLOR_SUCCESS,
+            )
 
     def _check_and_wait_for_user_mouse(self, auto_cfg: Dict[str, Any]) -> bool:
         """Yield control if the user moved the mouse away from the bot's last position."""

@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 import cv2
 import numpy as np
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -38,8 +38,16 @@ from ai_client import OpenAIVisionClient, draw_coordinate_grid
 from bot_engine import LOGS_DIR, BotEngine, SessionStats
 from capture import capture_window, find_game_window, zoom_out_village
 from config_store import PROVIDER_PRESETS, load_config, save_config
+from discord_notifier import (
+    COLOR_DANGER,
+    COLOR_INFO,
+    COLOR_SUCCESS,
+    COLOR_WARNING,
+    DiscordNotifier,
+    DiscordRemoteController,
+)
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 
 ATTACK_STRATEGIES = [
     "50% Loot Maxxing",
@@ -369,6 +377,8 @@ class EngineSignals(QObject):
     frame_updated = Signal(object, object)
     state_changed = Signal(bool, bool)
     api_test_finished = Signal(bool, str)
+    discord_test_finished = Signal(bool, str)
+    discord_command_received = Signal(str, str, str)
 
 
 def _fmt_int(val: Optional[int]) -> str:
@@ -405,12 +415,22 @@ class COCDashboardWindow(QMainWindow):
         self.resize(1180, 760)
         self.setMinimumSize(980, 660)
 
+        assets_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+        self._logo_png_path = os.path.join(assets_dir, "logo.png")
+        icon_path = os.path.join(assets_dir, "logo.ico")
+        if os.path.exists(icon_path):
+            self.setWindowIcon(QIcon(icon_path))
+        elif os.path.exists(self._logo_png_path):
+            self.setWindowIcon(QIcon(self._logo_png_path))
+
         self.signals = EngineSignals()
         self.signals.log_received.connect(self._on_log)
         self.signals.stats_updated.connect(self._on_stats)
         self.signals.frame_updated.connect(self._on_frame)
         self.signals.state_changed.connect(self._on_state_change)
         self.signals.api_test_finished.connect(self._on_api_test_result)
+        self.signals.discord_test_finished.connect(self._on_discord_test_result)
+        self.signals.discord_command_received.connect(self._on_discord_command)
 
         self.engine = BotEngine(
             on_log=lambda lvl, line: self.signals.log_received.emit(lvl, line),
@@ -418,10 +438,15 @@ class COCDashboardWindow(QMainWindow):
             on_frame=lambda img, dec: self.signals.frame_updated.emit(img, dec),
             on_state_change=lambda r, p: self.signals.state_changed.emit(r, p),
         )
+        self.discord_remote = DiscordRemoteController(
+            on_command=lambda cmd, arg, author: self.signals.discord_command_received.emit(cmd, arg, author),
+            on_log=lambda lvl, line: self.signals.log_received.emit(lvl, line),
+        )
 
         self._build_ui()
         self._load_cfg_into_ui()
         self._apply_theme(self.theme_key)
+        self._sync_discord_remote()
 
         self._runtime_timer = QTimer(self)
         self._runtime_timer.setInterval(1000)
@@ -449,6 +474,7 @@ class COCDashboardWindow(QMainWindow):
         self.pages.addWidget(self._wrap_scroll(self._build_ai_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_automation_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_schedule_page()))
+        self.pages.addWidget(self._wrap_scroll(self._build_discord_page()))
         self.pages.addWidget(self._wrap_scroll(self._build_gpg_page()))
         self.pages.addWidget(self._build_logs_page())
         self.pages.addWidget(self._wrap_scroll(self._build_appearance_page()))
@@ -472,14 +498,29 @@ class COCDashboardWindow(QMainWindow):
         lay.setContentsMargins(16, 18, 16, 16)
         lay.setSpacing(8)
 
-        # Brand header
+        # Brand header with logo emblem
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        if os.path.exists(self._logo_png_path):
+            logo_lbl = QLabel()
+            pix = QPixmap(self._logo_png_path).scaled(
+                44,
+                44,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            logo_lbl.setPixmap(pix)
+            logo_lbl.setFixedSize(46, 46)
+            brand_row.addWidget(logo_lbl)
+
         brand_lbl = QLabel(
-            '<span style="font-size:21px;font-weight:900;letter-spacing:0.6px;">'
+            '<span style="font-size:20px;font-weight:900;letter-spacing:0.6px;">'
             'CLASH <span style="color:#FF3B5C;">AI</span><br>'
             '<span style="color:#FFB938;">BOT</span></span>'
         )
         brand_lbl.setTextFormat(Qt.TextFormat.RichText)
-        lay.addWidget(brand_lbl)
+        brand_row.addWidget(brand_lbl, 1)
+        lay.addLayout(brand_row)
 
         ver_lbl = QLabel(f"v{APP_VERSION} · OpenAI Vision")
         ver_lbl.setObjectName("PageSubtitle")
@@ -493,6 +534,7 @@ class COCDashboardWindow(QMainWindow):
             "✦  AI & API",
             "⚙  Automation",
             "⏱  Schedule",
+            "💬  Discord",
             "🎮  Google Play Games",
             "☰  Logs",
             "☀  Appearance",
@@ -1265,6 +1307,167 @@ class COCDashboardWindow(QMainWindow):
         lay.addStretch(1)
         return page
 
+    def _build_discord_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(28, 22, 28, 28)
+        lay.setSpacing(16)
+
+        title = QLabel("DISCORD NOTIFICATIONS & REMOTE CONTROL")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+        sub = QLabel(
+            "Send live event embeds & screenshots via Discord Webhook, and control the bot remotely from a Discord channel using a Bot Token."
+        )
+        sub.setObjectName("PageSubtitle")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        # Card 1: Webhook & event notifications
+        wcard = self._make_card()
+        wlay = QGridLayout(wcard)
+        wlay.setContentsMargins(20, 18, 20, 18)
+        wlay.setHorizontalSpacing(14)
+        wlay.setVerticalSpacing(12)
+        wlay.setColumnStretch(1, 1)
+
+        wlay.addWidget(QLabel("Enable Event Notifications"), 0, 0)
+        self.sw_discord_enabled = ToggleSwitch(False, self.theme_key)
+        self._switches.append(self.sw_discord_enabled)
+        wlay.addWidget(self.sw_discord_enabled, 0, 1, Qt.AlignmentFlag.AlignLeft)
+
+        wlay.addWidget(QLabel("Webhook URL"), 1, 0)
+        self.inp_discord_webhook = QLineEdit()
+        self.inp_discord_webhook.setEchoMode(QLineEdit.EchoMode.Password)
+        self.inp_discord_webhook.setPlaceholderText("https://discord.com/api/webhooks/... (saved in config.local.json)")
+        wlay.addWidget(self.inp_discord_webhook, 1, 1)
+
+        self.btn_toggle_wh = QPushButton("Show")
+        self.btn_toggle_wh.setFixedWidth(78)
+        self.btn_toggle_wh.clicked.connect(
+            lambda: self._toggle_secret_field(self.inp_discord_webhook, self.btn_toggle_wh)
+        )
+        wlay.addWidget(self.btn_toggle_wh, 1, 2)
+
+        wbtn_row = QHBoxLayout()
+        self.btn_test_webhook = QPushButton("🔔 Send Test Notification")
+        self.btn_test_webhook.clicked.connect(self._test_discord_webhook)
+        wbtn_row.addWidget(self.btn_test_webhook)
+
+        btn_save_disc = QPushButton("Save Discord Settings")
+        btn_save_disc.setObjectName("PrimaryBtn")
+        btn_save_disc.clicked.connect(self._save_discord_settings)
+        wbtn_row.addWidget(btn_save_disc)
+        wbtn_row.addStretch(1)
+        wlay.addLayout(wbtn_row, 2, 1, 1, 2)
+
+        self.lbl_discord_status = QLabel("")
+        self.lbl_discord_status.setObjectName("CardSub")
+        self.lbl_discord_status.setWordWrap(True)
+        wlay.addWidget(self.lbl_discord_status, 3, 1, 1, 2)
+        lay.addWidget(wcard)
+
+        # Card 2: Event notification switches
+        ecard = self._make_card()
+        elay = QGridLayout(ecard)
+        elay.setContentsMargins(20, 18, 20, 18)
+        elay.setHorizontalSpacing(24)
+        elay.setVerticalSpacing(12)
+        elay.setColumnStretch(0, 1)
+        elay.setColumnStretch(1, 1)
+
+        self.sw_disc_start_stop = ToggleSwitch(True, self.theme_key)
+        self.sw_disc_battles = ToggleSwitch(True, self.theme_key)
+        self.sw_disc_errors = ToggleSwitch(True, self.theme_key)
+        self.sw_disc_breaks = ToggleSwitch(True, self.theme_key)
+        self.sw_disc_shots = ToggleSwitch(True, self.theme_key)
+        for sw in (
+            self.sw_disc_start_stop,
+            self.sw_disc_battles,
+            self.sw_disc_errors,
+            self.sw_disc_breaks,
+            self.sw_disc_shots,
+        ):
+            self._switches.append(sw)
+
+        elay.addLayout(self._make_bound_toggle_row(self.sw_disc_start_stop, "Notify on Start / Stop"), 0, 0)
+        elay.addLayout(self._make_bound_toggle_row(self.sw_disc_battles, "Notify on Battles & Stars"), 0, 1)
+        elay.addLayout(self._make_bound_toggle_row(self.sw_disc_errors, "Notify on Errors / Recovery / Failsafe"), 1, 0)
+        elay.addLayout(self._make_bound_toggle_row(self.sw_disc_breaks, "Notify on Scheduled Breaks"), 1, 1)
+        elay.addLayout(self._make_bound_toggle_row(self.sw_disc_shots, "Attach Live Screenshots"), 2, 0)
+
+        sum_row = QHBoxLayout()
+        sum_row.addWidget(QLabel("Periodic Summary (min, 0=off)"))
+        self.spn_disc_summary = QSpinBox()
+        self.spn_disc_summary.setRange(0, 720)
+        self.spn_disc_summary.setSingleStep(5)
+        sum_row.addWidget(self.spn_disc_summary)
+        elay.addLayout(sum_row, 2, 1)
+        lay.addWidget(ecard)
+
+        # Card 3: Two-Way Remote Control Bot
+        rcard = self._make_card()
+        rlay = QGridLayout(rcard)
+        rlay.setContentsMargins(20, 18, 20, 18)
+        rlay.setHorizontalSpacing(14)
+        rlay.setVerticalSpacing(12)
+        rlay.setColumnStretch(1, 1)
+
+        rlay.addWidget(QLabel("Enable Remote Control Bot"), 0, 0)
+        self.sw_disc_remote = ToggleSwitch(False, self.theme_key)
+        self._switches.append(self.sw_disc_remote)
+        rlay.addWidget(self.sw_disc_remote, 0, 1, Qt.AlignmentFlag.AlignLeft)
+
+        rlay.addWidget(QLabel("Discord Bot Token"), 1, 0)
+        self.inp_disc_token = QLineEdit()
+        self.inp_disc_token.setEchoMode(QLineEdit.EchoMode.Password)
+        self.inp_disc_token.setPlaceholderText("Bot token (needs Read Messages, Message Content, Send Messages)")
+        rlay.addWidget(self.inp_disc_token, 1, 1)
+
+        self.btn_toggle_tok = QPushButton("Show")
+        self.btn_toggle_tok.setFixedWidth(78)
+        self.btn_toggle_tok.clicked.connect(
+            lambda: self._toggle_secret_field(self.inp_disc_token, self.btn_toggle_tok)
+        )
+        rlay.addWidget(self.btn_toggle_tok, 1, 2)
+
+        rlay.addWidget(QLabel("Channel ID"), 2, 0)
+        self.inp_disc_channel = QLineEdit()
+        self.inp_disc_channel.setPlaceholderText("Right-click channel in Discord -> Copy Channel ID")
+        rlay.addWidget(self.inp_disc_channel, 2, 1, 1, 2)
+
+        rlay.addWidget(QLabel("Allowed User IDs (optional)"), 3, 0)
+        self.inp_disc_users = QLineEdit()
+        self.inp_disc_users.setPlaceholderText("Comma-separated Discord User IDs allowed to control the bot")
+        rlay.addWidget(self.inp_disc_users, 3, 1, 1, 2)
+
+        rlay.addWidget(QLabel("Prefix / Poll (s)"), 4, 0)
+        pr_row = QHBoxLayout()
+        self.inp_disc_prefix = QLineEdit()
+        self.inp_disc_prefix.setMaximumWidth(80)
+        self.inp_disc_prefix.setPlaceholderText("!")
+        pr_row.addWidget(self.inp_disc_prefix)
+        self.spn_disc_poll = QDoubleSpinBox()
+        self.spn_disc_poll.setRange(2.0, 30.0)
+        self.spn_disc_poll.setSingleStep(1.0)
+        pr_row.addWidget(self.spn_disc_poll)
+        self.btn_test_bot = QPushButton("⚡ Test Bot Connection")
+        self.btn_test_bot.clicked.connect(self._test_discord_bot)
+        pr_row.addWidget(self.btn_test_bot)
+        pr_row.addStretch(1)
+        rlay.addLayout(pr_row, 4, 1, 1, 2)
+
+        cmd_help = QLabel(
+            "Commands:  !status  ·  !screen  ·  !start  ·  !pause  ·  !stop  ·  !dryrun on|off  ·  !zoom  ·  !logs [n]  ·  !help"
+        )
+        cmd_help.setObjectName("CardSub")
+        cmd_help.setWordWrap(True)
+        rlay.addWidget(cmd_help, 5, 0, 1, 3)
+
+        lay.addWidget(rcard)
+        lay.addStretch(1)
+        return page
+
     def _build_gpg_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -1437,6 +1640,7 @@ class COCDashboardWindow(QMainWindow):
         atk = self.cfg.get("attack", {})
         rec = self.cfg.get("recovery", {})
         sched = self.cfg.get("schedule", {})
+        disc = self.cfg.get("discord", {})
         auto = self.cfg.get("automation", {})
 
         provider = ai.get("provider", "OpenAI")
@@ -1490,6 +1694,22 @@ class COCDashboardWindow(QMainWindow):
         self.spn_start_hour.setValue(int(sched.get("active_start_hour", 8)))
         self.spn_end_hour.setValue(int(sched.get("active_end_hour", 23)))
         self.spn_stop_after.setValue(int(sched.get("stop_after_minutes", 0)))
+
+        # Discord settings
+        self.sw_discord_enabled.setChecked(bool(disc.get("enabled", False)))
+        self.inp_discord_webhook.setText(str(disc.get("webhook_url", "")))
+        self.sw_disc_start_stop.setChecked(bool(disc.get("notify_start_stop", True)))
+        self.sw_disc_battles.setChecked(bool(disc.get("notify_battles", True)))
+        self.sw_disc_errors.setChecked(bool(disc.get("notify_errors", True)))
+        self.sw_disc_breaks.setChecked(bool(disc.get("notify_breaks", True)))
+        self.sw_disc_shots.setChecked(bool(disc.get("attach_screenshots", True)))
+        self.spn_disc_summary.setValue(int(disc.get("summary_interval_min", 30)))
+        self.sw_disc_remote.setChecked(bool(disc.get("remote_control_enabled", False)))
+        self.inp_disc_token.setText(str(disc.get("bot_token", "")))
+        self.inp_disc_channel.setText(str(disc.get("channel_id", "")))
+        self.inp_disc_users.setText(str(disc.get("allowed_user_ids", "")))
+        self.inp_disc_prefix.setText(str(disc.get("command_prefix", "!")))
+        self.spn_disc_poll.setValue(float(disc.get("poll_interval_sec", 4.0)))
 
         self.inp_window_title.setText(self.cfg.get("window_title", "Clash of Clans"))
         self.inp_village_name.setText(self.cfg.get("village_name", "-DEAN-"))
@@ -1556,6 +1776,22 @@ class COCDashboardWindow(QMainWindow):
         sched["active_end_hour"] = int(self.spn_end_hour.value())
         sched["stop_after_minutes"] = int(self.spn_stop_after.value())
 
+        disc = self.cfg.setdefault("discord", {})
+        disc["enabled"] = bool(self.sw_discord_enabled.isChecked())
+        disc["webhook_url"] = self.inp_discord_webhook.text().strip()
+        disc["notify_start_stop"] = bool(self.sw_disc_start_stop.isChecked())
+        disc["notify_battles"] = bool(self.sw_disc_battles.isChecked())
+        disc["notify_errors"] = bool(self.sw_disc_errors.isChecked())
+        disc["notify_breaks"] = bool(self.sw_disc_breaks.isChecked())
+        disc["attach_screenshots"] = bool(self.sw_disc_shots.isChecked())
+        disc["summary_interval_min"] = int(self.spn_disc_summary.value())
+        disc["remote_control_enabled"] = bool(self.sw_disc_remote.isChecked())
+        disc["bot_token"] = self.inp_disc_token.text().strip()
+        disc["channel_id"] = self.inp_disc_channel.text().strip()
+        disc["allowed_user_ids"] = self.inp_disc_users.text().strip()
+        disc["command_prefix"] = self.inp_disc_prefix.text().strip() or "!"
+        disc["poll_interval_sec"] = float(self.spn_disc_poll.value())
+
         auto = self.cfg.setdefault("automation", {})
         for key, switches in self._switch_pairs.items():
             if switches:
@@ -1571,8 +1807,184 @@ class COCDashboardWindow(QMainWindow):
     def _save_from_ui(self) -> None:
         cfg = self._collect_cfg_from_ui()
         save_config(cfg)
+        self.engine.update_config(cfg)
+        self._sync_discord_remote()
         self.lbl_api_status.setText("Saved settings to config.local.json.")
         self._on_log("INFO", f"{time.strftime('%H:%M:%S')} [INFO] Settings saved.")
+
+    def _save_discord_settings(self) -> None:
+        cfg = self._collect_cfg_from_ui()
+        save_config(cfg)
+        self.engine.update_config(cfg)
+        self._sync_discord_remote()
+        c = SCHEMES.get(self.theme_key, SCHEMES["night"])
+        self.lbl_discord_status.setStyleSheet(f"color: {c['success']}; font-weight: 600;")
+        remote_msg = " Remote listener active." if self.discord_remote.is_running else ""
+        self.lbl_discord_status.setText(f"Saved Discord settings to config.local.json.{remote_msg}")
+        self._on_log("INFO", f"{time.strftime('%H:%M:%S')} [INFO] Discord settings saved.{remote_msg}")
+
+    def _toggle_secret_field(self, field: QLineEdit, btn: QPushButton) -> None:
+        if field.echoMode() == QLineEdit.EchoMode.Password:
+            field.setEchoMode(QLineEdit.EchoMode.Normal)
+            btn.setText("Hide")
+        else:
+            field.setEchoMode(QLineEdit.EchoMode.Password)
+            btn.setText("Show")
+
+    def _sync_discord_remote(self) -> None:
+        disc_cfg = self.cfg.get("discord", {})
+        if disc_cfg.get("remote_control_enabled", False):
+            self.discord_remote.start(disc_cfg)
+        else:
+            self.discord_remote.stop()
+
+    def _test_discord_webhook(self) -> None:
+        cfg = self._collect_cfg_from_ui()
+        save_config(cfg)
+        self.btn_test_webhook.setEnabled(False)
+        self.lbl_discord_status.setText("Sending test notification to Discord...")
+
+        def worker():
+            notifier = DiscordNotifier(cfg.get("discord", {}))
+            ok, msg = notifier.test_webhook()
+            self.signals.discord_test_finished.emit(ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _test_discord_bot(self) -> None:
+        cfg = self._collect_cfg_from_ui()
+        save_config(cfg)
+        self.btn_test_bot.setEnabled(False)
+        self.lbl_discord_status.setText("Testing Discord Bot Token & Channel ID...")
+
+        def worker():
+            notifier = DiscordNotifier(cfg.get("discord", {}))
+            ok, msg = notifier.test_bot_connection()
+            self.signals.discord_test_finished.emit(ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_discord_test_result(self, ok: bool, msg: str) -> None:
+        self.btn_test_webhook.setEnabled(True)
+        self.btn_test_bot.setEnabled(True)
+        c = SCHEMES.get(self.theme_key, SCHEMES["night"])
+        color = c["success"] if ok else c["danger"]
+        self.lbl_discord_status.setStyleSheet(f"color: {color}; font-weight: 600;")
+        self.lbl_discord_status.setText(msg)
+        self._on_log("INFO" if ok else "ERROR", f"{time.strftime('%H:%M:%S')} [{'OK' if ok else 'ERROR'}] {msg}")
+
+    def _on_discord_command(self, cmd: str, arg: str, author: str) -> None:
+        """Handle two-way Discord remote-control commands safely on the Qt main thread."""
+        prefix = self.cfg.get("discord", {}).get("command_prefix", "!") or "!"
+
+        def send_reply(title: str, desc: str = "", color: int = COLOR_INFO, fields=None, frame=None) -> None:
+            threading.Thread(
+                target=self.discord_remote.reply_embed,
+                kwargs={"title": title, "description": desc, "color": color, "fields": fields, "frame_bgr": frame},
+                daemon=True,
+            ).start()
+
+        if cmd in ("help", "commands"):
+            send_reply(
+                "COC AI Bot — Discord Commands",
+                f"Control your PC bot remotely (requested by **@{author}**):",
+                color=COLOR_INFO,
+                fields=[
+                    (f"{prefix}status", "Live status, loot/hr, stars & API cost", False),
+                    (f"{prefix}screen", "Capture & upload live Clash of Clans screenshot", False),
+                    (f"{prefix}start / {prefix}pause / {prefix}stop", "Start, pause/resume, or stop the bot", False),
+                    (f"{prefix}dryrun on|off", "Toggle Observe-Only Dry-Run mode", False),
+                    (f"{prefix}zoom", "Send zoom-out mouse wheel notches", False),
+                    (f"{prefix}logs [n]", "Show the last N log lines (default 15)", False),
+                ],
+            )
+        elif cmd == "status":
+            state = "Paused" if self.engine.is_paused else ("Running" if self.engine.is_running else "Idle")
+            send_reply(
+                f"Bot Status: {state}",
+                f"Last observation: {self._last_stats.last_observation}",
+                color=COLOR_SUCCESS if self.engine.is_running else COLOR_INFO,
+                fields=self.engine._summary_fields(),
+            )
+        elif cmd in ("screen", "screenshot", "ss"):
+            title = self.cfg.get("window_title", "Clash of Clans")
+            frame, info, status = capture_window(title)
+            if frame is not None and info is not None:
+                send_reply(
+                    f"Live Screenshot — {info.title}",
+                    f"Captured `{frame.shape[1]}x{frame.shape[0]}` via `{status}`.",
+                    color=COLOR_INFO,
+                    frame=frame,
+                )
+            else:
+                send_reply("Screenshot Failed", f"`{status}`", color=COLOR_DANGER)
+        elif cmd == "start":
+            if self.engine.is_running:
+                send_reply("Already Running", "The bot is already running.", color=COLOR_WARNING)
+            else:
+                cfg = self._collect_cfg_from_ui()
+                save_config(cfg)
+                self.engine.start(cfg)
+                send_reply("Start Command Accepted", f"Starting bot (triggered by **@{author}**).", color=COLOR_SUCCESS)
+        elif cmd in ("pause", "resume"):
+            if not self.engine.is_running:
+                send_reply("Not Running", "Start the bot first before pausing.", color=COLOR_WARNING)
+            else:
+                paused = self.engine.pause_toggle()
+                send_reply(
+                    "Bot Paused" if paused else "Bot Resumed",
+                    f"Triggered by **@{author}**.",
+                    color=COLOR_WARNING if paused else COLOR_SUCCESS,
+                )
+        elif cmd == "stop":
+            if not self.engine.is_running:
+                send_reply("Already Idle", "The bot is not running.", color=COLOR_INFO)
+            else:
+                self.engine.stop()
+                send_reply("Stop Command Accepted", f"Stopping bot (triggered by **@{author}**).", color=COLOR_DANGER)
+        elif cmd == "dryrun":
+            val = arg.strip().lower()
+            if val in ("on", "true", "1", "yes"):
+                new_val = True
+            elif val in ("off", "false", "0", "no"):
+                new_val = False
+            else:
+                cur = bool(self.cfg.get("automation", {}).get("dry_run", True))
+                send_reply(
+                    "Dry-Run Mode",
+                    f"Currently **{'ON' if cur else 'OFF'}**. Use `{prefix}dryrun on` or `{prefix}dryrun off`.",
+                )
+                return
+            for sw in self._switch_pairs.get("dry_run", []):
+                sw.blockSignals(True)
+                sw.setChecked(new_val)
+                sw.blockSignals(False)
+            self.cfg.setdefault("automation", {})["dry_run"] = new_val
+            save_config(self.cfg)
+            self.engine.update_config(self.cfg)
+            send_reply(
+                f"Dry-Run Turned {'ON' if new_val else 'OFF'}",
+                f"Updated remotely by **@{author}**.",
+                color=COLOR_WARNING if not new_val else COLOR_SUCCESS,
+            )
+        elif cmd == "zoom":
+            title = self.cfg.get("window_title", "Clash of Clans")
+            info = find_game_window(title)
+            if info:
+                notches = int(self.cfg.get("automation", {}).get("zoom_notches", 12))
+                zoom_out_village(info, notches=notches, focus=True)
+                send_reply("Zoomed Out", f"Sent {notches} zoom-out notches to `{info.title}`.", color=COLOR_SUCCESS)
+            else:
+                send_reply("Zoom Failed", f"Window `{title}` not found.", color=COLOR_DANGER)
+        elif cmd == "logs":
+            try:
+                count = max(1, min(30, int(arg))) if arg else 15
+            except Exception:
+                count = 15
+            tail = "\n".join(line for _lvl, line in self._logs[-count:]) or "(no logs yet)"
+            send_reply(f"Last {count} Log Lines", f"```\n{tail[-3800:]}\n```", color=COLOR_INFO)
+        else:
+            send_reply("Unknown Command", f"Unknown `{prefix}{cmd}`. Send `{prefix}help` for valid commands.", color=COLOR_WARNING)
 
     def _on_grid_toggled(self, checked: bool) -> None:
         self.cfg.setdefault("ai", {})["coordinate_grid"] = checked
@@ -1870,6 +2282,7 @@ class COCDashboardWindow(QMainWindow):
         subprocess.Popen(["explorer", LOGS_DIR])
 
     def closeEvent(self, event) -> None:
+        self.discord_remote.stop()
         self.engine.stop()
         super().closeEvent(event)
 

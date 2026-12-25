@@ -1,6 +1,17 @@
+<div align="center">
+
+<img src="assets/logo.png" width="128" alt="COC AI Bot logo">
+
 # COC AI Bot
 
-An **OpenAI-compatible AI Vision bot** for **Clash of Clans** running natively on **Google Play Games on PC** — no Android emulator or ADB required. Includes a native **PySide6** desktop dashboard inspired by Clash Rekt Bot (`Rekt Night`, `Rekt Day`, and `High Contrast` themes).
+**OpenAI-compatible AI Vision bot for Clash of Clans running natively on Google Play Games on PC** — no Android emulator or ADB required. Includes a native **PySide6** desktop dashboard (`Rekt Night`, `Rekt Day`, and `High Contrast` themes) and **two-way Discord notifications & remote control**.
+
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-FF3B5C?style=flat-square)
+![Python](https://img.shields.io/badge/python-3.10%2B-4CC2FF?style=flat-square)
+![Google Play Games](https://img.shields.io/badge/Google%20Play%20Games-PC%20Native-22D39A?style=flat-square)
+![OpenAI Compatible](https://img.shields.io/badge/API-OpenAI%20Compatible-FFB938?style=flat-square)
+
+</div>
 
 > **Disclaimer:** Automating Clash of Clans is against Supercell's Terms of Service and can result in account bans. Use at your own risk. **Observe-Only (Dry-Run)** mode is enabled by default so you can test safely without clicking.
 
@@ -15,7 +26,8 @@ An **OpenAI-compatible AI Vision bot** for **Clash of Clans** running natively o
 - **Token-Saving Frame Diff & Stuck Recovery** — Skips redundant AI calls when the screen hasn't changed, and detects repeated ineffective clicks (`ESC` + zoom-out + AI recovery hint).
 - **Human-Like Input & Break Scheduler (`⏱ Schedule` tab)** — Bezier curved mouse movement with pixel jitter, **pause-on-user-mouse-move** (yields control when you move your mouse), periodic randomized breaks, active-hours window, and auto-stop session timers.
 - **Clash Rekt Bot-Style Dashboard** — Live KPI cards (`Runtime`, `AI Cycles + $ Cost`, `Actions`, `Gold/hr`, `Elixir/hr`, `Dark Elixir/hr`), **Stars per Attack (0★–3★)** strip, **Live AI Vision** preview with numbered action crosshairs, Quick Switches, live logs, and 3 themes.
-- **Secret Isolation** — Your API key is stored in `config.local.json` (gitignored), never in `config.json` or logs.
+- **Discord Notifications & Two-Way Remote Control (`💬 Discord` tab)** — Rich color-coded embeds + live screenshot attachments via Webhook or Bot Token (start/stop, battles & stars, errors/recovery/failsafe, breaks, periodic summaries), plus remote commands (`!status`, `!screen`, `!start`, `!pause`, `!stop`, `!dryrun on|off`, `!zoom`, `!logs`, `!help`) locked to your Discord User IDs.
+- **Secret Isolation** — Your API key, Discord Webhook URL, and Discord Bot Token are stored only in `config.local.json` (gitignored), never in `config.json` or logs.
 
 ---
 
@@ -104,6 +116,15 @@ Toggle what the AI model is allowed to do:
 3. Click **Stop**, turn **Observe-Only (Dry-Run)** OFF when ready, and click **Start bot** again for live control.
 4. **Emergency Stop:** Move your mouse cursor to the **top-left corner `(0, 0)`** of your screen at any time to immediately stop the bot.
 
+### 5. Discord Notifications & Remote Control (`💬 Discord` tab, Optional)
+- **Event Notifications (Webhook — easiest):**
+  1. In Discord, open **Server Settings → Integrations → Webhooks → New Webhook** and copy the Webhook URL.
+  2. Paste it in the **`Discord`** tab, toggle **Enable Event Notifications**, click **Send Test Notification**, then **Save Discord Settings**.
+- **Two-Way Remote Control (Discord Bot Token):**
+  1. Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications), enable **Message Content Intent**, invite it to your private server with **Read Messages / View Channels**, **Send Messages**, **Attach Files**, and **Read Message History**.
+  2. Paste the **Bot Token**, **Channel ID**, and your **Allowed User IDs** in the **`Discord`** tab, enable **Remote Control Bot**, click **Test Bot Connection**, then **Save Discord Settings**.
+  3. Control your PC bot from Discord with: `!status`, `!screen`, `!start`, `!pause`, `!stop`, `!dryrun on|off`, `!zoom`, `!logs [n]`, `!help`.
+
 ---
 
 ## Configuration & Logs
@@ -118,9 +139,13 @@ Toggle what the AI model is allowed to do:
 
 ```text
 COC-BOT/
+├── assets/
+│   ├── logo.png         # Project & Discord bot avatar icon (512x512 PNG)
+│   └── logo.ico         # Windows application icon
 ├── home.py              # Entrypoint (launches PySide6 dashboard or --headless mode)
 ├── dashboard.py         # Clash Rekt Bot-style PySide6 desktop GUI
 ├── bot_engine.py        # Background capture -> AI vision -> Win32 action loop
+├── discord_notifier.py  # Discord Webhook notifications & Bot REST remote control
 ├── ai_client.py         # OpenAI-compatible Vision API client & JSON decision parser
 ├── capture.py           # DPI-aware Google Play Games window capture & Win32 input
 ├── config_store.py      # Config persistence (config.json + gitignored config.local.json)
