@@ -61,9 +61,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "jpeg_quality": 80,
         "cycle_interval_sec": 4.0,
         "timeout_sec": 30.0,
+        "coordinate_grid": True,
+        "grid_divisions": 10,
+        "max_batch_actions": 8,
         "custom_instructions": (
             "Prioritize collecting full gold mines, elixir collectors, dark elixir drills, "
-            "and loot carts first. Dismiss harmless popups or reload screens safely."
+            "and loot carts first. Dismiss harmless popups or reload screens safely. "
+            "In battles or repetitive collection, batch multiple actions in one response."
         ),
     },
     "automation": {
@@ -75,9 +79,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_upgrade": False,
         "builder_base": False,
         "clan_donations": False,
+        "auto_zoom_out": True,
+        "zoom_notches": 12,
         "focus_before_click": True,
         "corner_failsafe": True,
-        "action_delay_sec": 0.4,
+        "action_delay_sec": 0.35,
         "max_actions_per_session": 0,
     },
 }

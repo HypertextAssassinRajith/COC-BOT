@@ -1,10 +1,11 @@
-"""OpenAI-compatible Vision API client for Clash of Clans automation."""
+"""OpenAI-compatible Vision API client with coordinate grid overlay and multi-action batching."""
 
 from __future__ import annotations
 
 import base64
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -15,11 +16,16 @@ from openai import OpenAI
 
 @dataclass
 class BotAction:
-    type: str = "wait"  # click | drag | key | wait | none
+    type: str = "wait"  # click | hold | deploy_line | drag | scroll | key | wait | none
     x_norm: Optional[float] = None
     y_norm: Optional[float] = None
     x2_norm: Optional[float] = None
     y2_norm: Optional[float] = None
+    count: int = 1
+    duration_sec: float = 0.6
+    delta: int = -120
+    repeats: int = 1
+    wait_after_ms: int = 0
     key: str = ""
     category: str = "general"
     reason: str = ""
@@ -34,18 +40,89 @@ class AIDecision:
     dark_elixir: Optional[int] = None
     builders_free: Optional[int] = None
     observation: str = ""
-    action: BotAction = field(default_factory=BotAction)
+    actions: List[BotAction] = field(default_factory=lambda: [BotAction()])
     raw_text: str = ""
     latency_ms: int = 0
     tokens_used: int = 0
+
+    @property
+    def action(self) -> BotAction:
+        """Backward-compatible accessor for the primary (first) action."""
+        return self.actions[0] if self.actions else BotAction()
+
+
+def draw_coordinate_grid(frame_bgr: np.ndarray, divisions: int = 10) -> np.ndarray:
+    """Overlay a semi-transparent normalized (0.0-1.0) coordinate grid with edge labels.
+
+    Dramatically improves click/deploy coordinate accuracy for Vision LLMs.
+    """
+    divs = max(4, min(20, int(divisions)))
+    h, w = frame_bgr.shape[:2]
+    overlay = frame_bgr.copy()
+
+    line_color = (255, 220, 90)  # bright cyan-yellow (BGR)
+    mid_color = (180, 160, 70)
+
+    # Minor half-step lines (very faint)
+    for i in range(1, divs * 2):
+        if i % 2 == 0:
+            continue
+        frac = i / float(divs * 2)
+        x = int(round(frac * (w - 1)))
+        y = int(round(frac * (h - 1)))
+        cv2.line(overlay, (x, 0), (x, h - 1), mid_color, 1, cv2.LINE_AA)
+        cv2.line(overlay, (0, y), (w - 1, y), mid_color, 1, cv2.LINE_AA)
+
+    out = cv2.addWeighted(overlay, 0.16, frame_bgr, 0.84, 0)
+
+    # Major grid lines (0.1 .. 0.9)
+    major_overlay = out.copy()
+    for i in range(1, divs):
+        frac = i / float(divs)
+        x = int(round(frac * (w - 1)))
+        y = int(round(frac * (h - 1)))
+        cv2.line(major_overlay, (x, 0), (x, h - 1), line_color, 1, cv2.LINE_AA)
+        cv2.line(major_overlay, (0, y), (w - 1, y), line_color, 1, cv2.LINE_AA)
+
+    out = cv2.addWeighted(major_overlay, 0.42, out, 0.58, 0)
+
+    # Crisp pill labels along all four borders
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = max(0.38, min(0.55, w / 2600.0))
+    thickness = 1
+
+    def _draw_pill(text: str, cx: int, cy: int) -> None:
+        (tw, th), _ = cv2.getTextSize(text, font, scale, thickness)
+        pad_x, pad_y = 4, 3
+        x1 = max(0, min(w - tw - pad_x * 2 - 1, cx - tw // 2 - pad_x))
+        y1 = max(0, min(h - th - pad_y * 2 - 1, cy - th // 2 - pad_y))
+        x2 = x1 + tw + pad_x * 2
+        y2 = y1 + th + pad_y * 2
+        cv2.rectangle(out, (x1, y1), (x2, y2), (16, 18, 32), -1)
+        cv2.rectangle(out, (x1, y1), (x2, y2), (90, 210, 255), 1)
+        cv2.putText(out, text, (x1 + pad_x, y2 - pad_y), font, scale, (110, 240, 255), thickness, cv2.LINE_AA)
+
+    for i in range(1, divs):
+        frac = i / float(divs)
+        label = f"{frac:.1f}" if divs == 10 else f"{frac:.2f}"
+        x = int(round(frac * (w - 1)))
+        y = int(round(frac * (h - 1)))
+        _draw_pill(label, x, 12)
+        _draw_pill(label, x, h - 13)
+        _draw_pill(label, 18, y)
+        _draw_pill(label, w - 19, y)
+
+    return out
 
 
 def encode_frame_base64(
     frame_bgr: np.ndarray,
     max_width: int = 1280,
     jpeg_quality: int = 80,
+    coordinate_grid: bool = True,
+    grid_divisions: int = 10,
 ) -> Tuple[str, int, int]:
-    """Resize and JPEG-encode a BGR frame to a base64 string."""
+    """Resize, optionally overlay coordinate grid, and JPEG-encode a BGR frame to base64."""
     h, w = frame_bgr.shape[:2]
     resized = frame_bgr
     if max_width > 0 and w > max_width:
@@ -55,6 +132,9 @@ def encode_frame_base64(
             (max_width, max(1, int(round(h * scale)))),
             interpolation=cv2.INTER_AREA,
         )
+    if coordinate_grid:
+        resized = draw_coordinate_grid(resized, divisions=grid_divisions)
+
     ok, buf = cv2.imencode(
         ".jpg",
         resized,
@@ -68,10 +148,13 @@ def encode_frame_base64(
 
 
 def build_system_prompt(cfg: Dict[str, Any]) -> str:
-    """Build a strict JSON system prompt reflecting the user's enabled bot switches."""
+    """Build a strict JSON system prompt reflecting enabled switches, grid, and multi-action batching."""
     auto = cfg.get("automation", {})
+    ai_cfg = cfg.get("ai", {})
     village_name = cfg.get("village_name", "").strip()
-    custom = cfg.get("ai", {}).get("custom_instructions", "").strip()
+    custom = ai_cfg.get("custom_instructions", "").strip()
+    use_grid = bool(ai_cfg.get("coordinate_grid", True))
+    max_batch = max(1, min(20, int(ai_cfg.get("max_batch_actions", 8))))
 
     allowed: List[str] = []
     forbidden: List[str] = []
@@ -80,7 +163,7 @@ def build_system_prompt(cfg: Dict[str, Any]) -> str:
         ("collect_resources", "Collect gold mines, elixir collectors, dark elixir drills, and loot cart"),
         ("dismiss_popups", "Dismiss harmless popups, reconnect/reload prompts, or news dialogs"),
         ("claim_rewards", "Claim free event/season/pass rewards (never spend gems)"),
-        ("auto_attack", "Start farming attacks, search for lootable bases, and deploy troops"),
+        ("auto_attack", "Start farming attacks, search for lootable bases, and deploy troops/spells/heroes"),
         ("auto_upgrade", "Upgrade buildings or walls using gold/elixir (never spend gems)"),
         ("builder_base", "Switch to Builder Base and collect/battle there"),
         ("clan_donations", "Open clan chat and donate/request troops"),
@@ -91,20 +174,28 @@ def build_system_prompt(cfg: Dict[str, Any]) -> str:
         else:
             forbidden.append(f"- {key}: DO NOT perform ({desc})")
 
-    allowed_block = "\n".join(allowed) if allowed else "- Observe only (return action.type = 'wait')"
+    allowed_block = "\n".join(allowed) if allowed else "- Observe only (return a single 'wait' action)"
     forbidden_block = "\n".join(forbidden) if forbidden else "- None"
 
     dry_note = (
-        "NOTE: Dry-Run (Observe-Only) is currently ON, so still report what action you WOULD take."
+        "NOTE: Dry-Run (Observe-Only) is currently ON, so still report the exact action(s) you WOULD execute."
         if auto.get("dry_run", True)
-        else "Live control is ON — only propose accurate, safe clicks."
+        else "Live control is ON — only propose accurate, safe actions."
+    )
+
+    grid_note = (
+        "A normalized 0.0-1.0 coordinate grid is drawn directly over the screenshot (X left->right, Y top->bottom). "
+        "Use the labeled grid lines to read exact x_norm and y_norm coordinates."
+        if use_grid
+        else "All coordinates must be normalized floats between 0.0 and 1.0 (0,0 = top-left, 1,1 = bottom-right)."
     )
 
     return f"""You are an expert Clash of Clans vision automation agent running on Google Play Games on PC.
-Analyze the provided game screenshot and decide ONE single next action.
+Analyze the provided game screenshot and return an ordered batch of 1 to {max_batch} actions to execute now.
 
 Expected village name (if visible): {village_name or '(any)'}
 {dry_note}
+{grid_note}
 
 ALLOWED behaviors:
 {allowed_block}
@@ -112,16 +203,27 @@ ALLOWED behaviors:
 DISALLOWED behaviors (strictly forbidden):
 {forbidden_block}
 
+SUPPORTED ACTION TYPES:
+- "click": left click at (x_norm, y_norm). Optional "count" (1-20) for rapid taps on the same spot.
+- "hold": press and hold at (x_norm, y_norm) for "duration_sec" (0.2-3.0) to spam-deploy troops at one point.
+- "deploy_line": rapidly tap "count" (2-25) evenly spaced points from (x_norm, y_norm) to (x2_norm, y2_norm) to spread troops along an edge.
+- "drag": pan camera or swipe from (x_norm, y_norm) to (x2_norm, y2_norm) over "duration_sec".
+- "scroll": mouse wheel at (x_norm, y_norm) with "delta" (-120 = zoom out, +120 = zoom in) and "repeats" (1-15). Use negative delta to zoom out if the village is zoomed in too close.
+- "key": press a keyboard key ("esc", "enter", "space", etc.).
+- "wait": pause without input ("duration_sec").
+
+BATCHING GUIDELINES:
+- You may return up to {max_batch} sequential actions in "actions" when targets are already visible on screen (e.g., click multiple full resource collectors in one batch, or in battle: scroll zoom out -> click troop slot -> deploy_line -> click hero slot -> click deploy).
+- Stop the batch whenever the next step requires seeing a new screen (e.g., after clicking "Find a Match" or opening a menu).
+- If no allowed action is needed right now, return one action with "type": "wait".
+
 HARD SAFETY RULES:
-- NEVER spend gems, buy store offers, leave clan, or delete/change account settings.
-- All coordinates MUST be normalized floats between 0.0 and 1.0 relative to the screenshot:
-  (0.0, 0.0) is top-left, (1.0, 1.0) is bottom-right.
-- If no allowed action is needed right now, return action.type = "wait".
+- NEVER spend gems, buy store offers, leave clan, or change account settings.
 
 Extra user instructions:
 {custom or 'None'}
 
-Respond ONLY with a single valid JSON object (no markdown fences, no commentary) using this exact schema:
+Respond ONLY with a single valid JSON object (no markdown fences, no commentary) matching this schema:
 {{
   "screen": "home_village | builder_base | attack_search | battle | shop | clan | loading | popup | unknown",
   "village_name": "string or empty",
@@ -132,16 +234,23 @@ Respond ONLY with a single valid JSON object (no markdown fences, no commentary)
     "builders_free": integer_or_null
   }},
   "observation": "concise 1-sentence description of what is on screen",
-  "action": {{
-    "type": "click | drag | key | wait | none",
-    "x_norm": float_0_to_1_or_null,
-    "y_norm": float_0_to_1_or_null,
-    "x2_norm": float_0_to_1_or_null,
-    "y2_norm": float_0_to_1_or_null,
-    "key": "optional key like esc/enter/space or empty string",
-    "category": "collect_resources | dismiss_popups | claim_rewards | auto_attack | auto_upgrade | builder_base | clan_donations | wait",
-    "reason": "short explanation for this action"
-  }}
+  "actions": [
+    {{
+      "type": "click | hold | deploy_line | drag | scroll | key | wait",
+      "x_norm": float_0_to_1_or_null,
+      "y_norm": float_0_to_1_or_null,
+      "x2_norm": float_0_to_1_or_null,
+      "y2_norm": float_0_to_1_or_null,
+      "count": 1,
+      "duration_sec": 0.6,
+      "delta": -120,
+      "repeats": 1,
+      "wait_after_ms": 150,
+      "key": "",
+      "category": "collect_resources | dismiss_popups | claim_rewards | auto_attack | auto_upgrade | builder_base | clan_donations | wait",
+      "reason": "short explanation for this step"
+    }}
+  ]
 }}"""
 
 
@@ -178,6 +287,15 @@ def _to_int_or_none(val: Any) -> Optional[int]:
     return None
 
 
+def _to_signed_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(round(float(val)))
+    except Exception:
+        return default
+
+
 def _to_float_or_none(val: Any) -> Optional[float]:
     if val is None or isinstance(val, bool):
         return None
@@ -188,12 +306,68 @@ def _to_float_or_none(val: Any) -> Optional[float]:
         return None
 
 
+def _to_positive_float(val: Any, default: float, lo: float = 0.05, hi: float = 10.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return max(lo, min(hi, float(val)))
+    except Exception:
+        return default
+
+
+def _parse_action_dict(act: Dict[str, Any]) -> BotAction:
+    return BotAction(
+        type=str(act.get("type", "wait") or "wait").strip().lower(),
+        x_norm=_to_float_or_none(act.get("x_norm")),
+        y_norm=_to_float_or_none(act.get("y_norm")),
+        x2_norm=_to_float_or_none(act.get("x2_norm")),
+        y2_norm=_to_float_or_none(act.get("y2_norm")),
+        count=max(1, min(25, _to_signed_int(act.get("count"), 1))),
+        duration_sec=_to_positive_float(act.get("duration_sec"), 0.6, lo=0.1, hi=5.0),
+        delta=_to_signed_int(act.get("delta"), -120),
+        repeats=max(1, min(25, _to_signed_int(act.get("repeats"), 1))),
+        wait_after_ms=max(0, min(5000, _to_signed_int(act.get("wait_after_ms"), 0))),
+        key=str(act.get("key", "") or "").strip(),
+        category=str(act.get("category", "general") or "general").strip().lower(),
+        reason=str(act.get("reason", "") or "").strip(),
+    )
+
+
+def parse_decision_json(raw_text: str, max_batch: int = 8) -> AIDecision:
+    """Parse raw model JSON output into a typed AIDecision (supports both actions[] and legacy action)."""
+    data = _extract_json_object(raw_text)
+    res = data.get("resources") if isinstance(data.get("resources"), dict) else {}
+
+    parsed_actions: List[BotAction] = []
+    raw_actions = data.get("actions")
+    if isinstance(raw_actions, list) and raw_actions:
+        for item in raw_actions[: max(1, int(max_batch))]:
+            if isinstance(item, dict):
+                parsed_actions.append(_parse_action_dict(item))
+    elif isinstance(data.get("action"), dict):
+        parsed_actions.append(_parse_action_dict(data["action"]))
+
+    if not parsed_actions:
+        parsed_actions.append(BotAction(type="wait", category="wait", reason="No action returned"))
+
+    return AIDecision(
+        screen=str(data.get("screen", "unknown") or "unknown").strip(),
+        village_name=str(data.get("village_name", "") or "").strip(),
+        gold=_to_int_or_none(res.get("gold")),
+        elixir=_to_int_or_none(res.get("elixir")),
+        dark_elixir=_to_int_or_none(res.get("dark_elixir")),
+        builders_free=_to_int_or_none(res.get("builders_free")),
+        observation=str(data.get("observation", "") or "").strip(),
+        actions=parsed_actions,
+        raw_text=raw_text,
+    )
+
+
 class OpenAIVisionClient:
     """Thin wrapper around the OpenAI Python SDK for any OpenAI-compatible endpoint."""
 
     def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 30.0):
         self.base_url = (base_url or "https://api.openai.com/v1").strip()
-        # Local servers like Ollama/LM Studio accept any non-empty dummy key
         effective_key = (api_key or "").strip() or "local-no-key"
         self.model = (model or "gpt-4o-mini").strip()
         self.timeout = float(timeout)
@@ -223,30 +397,37 @@ class OpenAIVisionClient:
         cfg: Dict[str, Any],
         recent_history: Optional[List[str]] = None,
     ) -> AIDecision:
-        import time
-
         ai_cfg = cfg.get("ai", {})
+        use_grid = bool(ai_cfg.get("coordinate_grid", True))
+        grid_divs = int(ai_cfg.get("grid_divisions", 10))
+        max_batch = max(1, min(20, int(ai_cfg.get("max_batch_actions", 8))))
+
         b64, rw, rh = encode_frame_base64(
             frame_bgr,
             max_width=int(ai_cfg.get("image_max_width", 1280)),
             jpeg_quality=int(ai_cfg.get("jpeg_quality", 80)),
+            coordinate_grid=use_grid,
+            grid_divisions=grid_divs,
         )
 
         system_prompt = build_system_prompt(cfg)
         history_block = ""
         if recent_history:
-            history_block = "\nRecent bot actions:\n" + "\n".join(f"- {h}" for h in recent_history[-5:])
+            history_block = "\nRecent bot actions:\n" + "\n".join(f"- {h}" for h in recent_history[-6:])
 
         user_text = (
             f"Current Clash of Clans screenshot ({rw}x{rh}). "
-            f"Identify screen state, resources, and the best single next action as JSON.{history_block}"
+            f"Identify screen state, resources, and up to {max_batch} ordered actions as JSON.{history_block}"
         )
+
+        # Give larger token budget when batching multiple actions
+        req_max_tokens = max(int(ai_cfg.get("max_tokens", 512)), 256 + max_batch * 90)
 
         t0 = time.perf_counter()
         resp = self.client.chat.completions.create(
             model=self.model,
             temperature=float(ai_cfg.get("temperature", 0.2)),
-            max_tokens=int(ai_cfg.get("max_tokens", 512)),
+            max_tokens=req_max_tokens,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {
@@ -271,31 +452,7 @@ class OpenAIVisionClient:
         if getattr(resp, "usage", None) and getattr(resp.usage, "total_tokens", None):
             tokens = int(resp.usage.total_tokens)
 
-        data = _extract_json_object(raw_text)
-        res = data.get("resources") if isinstance(data.get("resources"), dict) else {}
-        act = data.get("action") if isinstance(data.get("action"), dict) else {}
-
-        action = BotAction(
-            type=str(act.get("type", "wait") or "wait").strip().lower(),
-            x_norm=_to_float_or_none(act.get("x_norm")),
-            y_norm=_to_float_or_none(act.get("y_norm")),
-            x2_norm=_to_float_or_none(act.get("x2_norm")),
-            y2_norm=_to_float_or_none(act.get("y2_norm")),
-            key=str(act.get("key", "") or "").strip(),
-            category=str(act.get("category", "general") or "general").strip().lower(),
-            reason=str(act.get("reason", "") or "").strip(),
-        )
-
-        return AIDecision(
-            screen=str(data.get("screen", "unknown") or "unknown").strip(),
-            village_name=str(data.get("village_name", "") or "").strip(),
-            gold=_to_int_or_none(res.get("gold")),
-            elixir=_to_int_or_none(res.get("elixir")),
-            dark_elixir=_to_int_or_none(res.get("dark_elixir")),
-            builders_free=_to_int_or_none(res.get("builders_free")),
-            observation=str(data.get("observation", "") or "").strip(),
-            action=action,
-            raw_text=raw_text,
-            latency_ms=latency_ms,
-            tokens_used=tokens,
-        )
+        decision = parse_decision_json(raw_text, max_batch=max_batch)
+        decision.latency_ms = latency_ms
+        decision.tokens_used = tokens
+        return decision

@@ -226,18 +226,105 @@ def click_norm(
     x_norm: float,
     y_norm: float,
     focus: bool = True,
-    delay: float = 0.08,
+    delay: float = 0.06,
+    count: int = 1,
 ) -> Tuple[int, int]:
-    """Perform a left click at normalized coordinates inside the game client area."""
+    """Perform one or more rapid left clicks at normalized coordinates inside the game client area."""
+    if focus:
+        focus_window(info.hwnd)
+    sx, sy = norm_to_screen(info, x_norm, y_norm)
+    taps = max(1, min(20, int(count)))
+    win32api.SetCursorPos((sx, sy))
+    time.sleep(0.03)
+    for i in range(taps):
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        time.sleep(0.03)
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        if i + 1 < taps:
+            time.sleep(max(0.04, delay))
+    return sx, sy
+
+
+def hold_norm(
+    info: WindowInfo,
+    x_norm: float,
+    y_norm: float,
+    duration: float = 0.8,
+    focus: bool = True,
+) -> Tuple[int, int]:
+    """Press and hold the left mouse button at normalized coordinates (ideal for rapid troop spam)."""
+    if focus:
+        focus_window(info.hwnd)
+    sx, sy = norm_to_screen(info, x_norm, y_norm)
+    hold_sec = max(0.1, min(4.0, float(duration)))
+    win32api.SetCursorPos((sx, sy))
+    time.sleep(0.03)
+    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+    time.sleep(hold_sec)
+    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    return sx, sy
+
+
+def deploy_line_norm(
+    info: WindowInfo,
+    x1_norm: float,
+    y1_norm: float,
+    x2_norm: float,
+    y2_norm: float,
+    count: int = 6,
+    delay: float = 0.06,
+    focus: bool = True,
+) -> list[Tuple[int, int]]:
+    """Tap evenly spaced points along a line segment (ideal for spreading troops along an edge)."""
+    if focus:
+        focus_window(info.hwnd)
+    taps = max(2, min(25, int(count)))
+    sx1, sy1 = norm_to_screen(info, x1_norm, y1_norm)
+    sx2, sy2 = norm_to_screen(info, x2_norm, y2_norm)
+    points: list[Tuple[int, int]] = []
+
+    for i in range(taps):
+        t = i / float(taps - 1)
+        cx = int(round(sx1 + (sx2 - sx1) * t))
+        cy = int(round(sy1 + (sy2 - sy1) * t))
+        win32api.SetCursorPos((cx, cy))
+        time.sleep(0.02)
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        time.sleep(0.025)
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        points.append((cx, cy))
+        if i + 1 < taps:
+            time.sleep(max(0.03, delay))
+    return points
+
+
+def scroll_norm(
+    info: WindowInfo,
+    x_norm: float = 0.5,
+    y_norm: float = 0.5,
+    delta: int = -120,
+    repeats: int = 1,
+    delay: float = 0.05,
+    focus: bool = True,
+) -> Tuple[int, int]:
+    """Send mouse wheel scroll notches inside the game window (negative delta = zoom out)."""
     if focus:
         focus_window(info.hwnd)
     sx, sy = norm_to_screen(info, x_norm, y_norm)
     win32api.SetCursorPos((sx, sy))
-    time.sleep(0.04)
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-    time.sleep(max(0.03, delay))
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    time.sleep(0.03)
+    steps = max(1, min(25, int(repeats)))
+    wheel_delta = int(delta) if int(delta) != 0 else -120
+    for i in range(steps):
+        win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, wheel_delta, 0)
+        if i + 1 < steps:
+            time.sleep(max(0.03, delay))
     return sx, sy
+
+
+def zoom_out_village(info: WindowInfo, notches: int = 12, focus: bool = True) -> Tuple[int, int]:
+    """Zoom all the way out on Google Play Games on PC using mouse wheel notches."""
+    return scroll_norm(info, 0.5, 0.5, delta=-120, repeats=max(1, int(notches)), delay=0.04, focus=focus)
 
 
 def drag_norm(

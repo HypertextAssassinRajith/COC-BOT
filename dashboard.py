@@ -34,12 +34,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ai_client import OpenAIVisionClient
+from ai_client import OpenAIVisionClient, draw_coordinate_grid
 from bot_engine import LOGS_DIR, BotEngine, SessionStats
-from capture import capture_window, find_game_window
+from capture import capture_window, find_game_window, zoom_out_village
 from config_store import PROVIDER_PRESETS, load_config, save_config
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 SCHEMES: Dict[str, Dict[str, str]] = {
     "night": {
@@ -842,11 +842,24 @@ class COCDashboardWindow(QMainWindow):
         self._lockable_widgets.append(self.spn_timeout)
         tlay.addWidget(self.spn_timeout, 1, 3)
 
-        tlay.addWidget(QLabel("Custom AI Strategy Instructions"), 2, 0, 1, 4)
+        tlay.addWidget(QLabel("Max Batch Actions / Call"), 2, 0)
+        self.spn_max_batch = QSpinBox()
+        self.spn_max_batch.setRange(1, 20)
+        self._lockable_widgets.append(self.spn_max_batch)
+        tlay.addWidget(self.spn_max_batch, 2, 1)
+
+        tlay.addWidget(QLabel("Coordinate Grid (0.0–1.0)"), 2, 2)
+        self.sw_coord_grid = ToggleSwitch(True, self.theme_key)
+        self.sw_coord_grid.toggled.connect(self._on_grid_toggled)
+        self._switches.append(self.sw_coord_grid)
+        self._lockable_widgets.append(self.sw_coord_grid)
+        tlay.addWidget(self.sw_coord_grid, 2, 3, Qt.AlignmentFlag.AlignLeft)
+
+        tlay.addWidget(QLabel("Custom AI Strategy Instructions"), 3, 0, 1, 4)
         self.txt_prompt = QPlainTextEdit()
         self.txt_prompt.setMinimumHeight(96)
         self._lockable_widgets.append(self.txt_prompt)
-        tlay.addWidget(self.txt_prompt, 3, 0, 1, 4)
+        tlay.addWidget(self.txt_prompt, 4, 0, 1, 4)
 
         lay.addWidget(tune)
         lay.addStretch(1)
@@ -879,6 +892,7 @@ class COCDashboardWindow(QMainWindow):
             ("auto_upgrade", "Auto upgrades", "Upgrade suggested buildings or walls with gold/elixir."),
             ("builder_base", "Builder Base", "Switch to Builder Base to collect resources or battle."),
             ("clan_donations", "Clan requests & donations", "Open clan chat to donate or request troops."),
+            ("auto_zoom_out", "Auto zoom-out on start", "Scroll mouse wheel out at startup so the full village is visible."),
             ("focus_before_click", "Focus window before clicking", "Bring Google Play Games window to foreground before mouse input."),
             ("corner_failsafe", "Top-left corner failsafe", "Immediately stop the bot if you move your mouse to (0, 0)."),
         ]
@@ -957,6 +971,10 @@ class COCDashboardWindow(QMainWindow):
         btn_cap.setObjectName("PrimaryBtn")
         btn_cap.clicked.connect(self._test_gpg_capture)
         row.addWidget(btn_cap)
+
+        btn_zoom = QPushButton("🔎 Zoom Out Now")
+        btn_zoom.clicked.connect(self._zoom_out_gpg)
+        row.addWidget(btn_zoom)
 
         btn_save = QPushButton("Save")
         btn_save.clicked.connect(self._save_from_ui)
@@ -1096,6 +1114,10 @@ class COCDashboardWindow(QMainWindow):
         self.spn_img_width.setValue(int(ai.get("image_max_width", 1280)))
         self.spn_temp.setValue(float(ai.get("temperature", 0.2)))
         self.spn_timeout.setValue(float(ai.get("timeout_sec", 30.0)))
+        self.spn_max_batch.setValue(int(ai.get("max_batch_actions", 8)))
+        self.sw_coord_grid.blockSignals(True)
+        self.sw_coord_grid.setChecked(bool(ai.get("coordinate_grid", True)))
+        self.sw_coord_grid.blockSignals(False)
         self.txt_prompt.setPlainText(ai.get("custom_instructions", ""))
 
         self.inp_window_title.setText(self.cfg.get("window_title", "Clash of Clans"))
@@ -1126,6 +1148,8 @@ class COCDashboardWindow(QMainWindow):
         ai["image_max_width"] = int(self.spn_img_width.value())
         ai["temperature"] = float(self.spn_temp.value())
         ai["timeout_sec"] = float(self.spn_timeout.value())
+        ai["max_batch_actions"] = int(self.spn_max_batch.value())
+        ai["coordinate_grid"] = bool(self.sw_coord_grid.isChecked())
         ai["custom_instructions"] = self.txt_prompt.toPlainText().strip()
 
         auto = self.cfg.setdefault("automation", {})
@@ -1143,6 +1167,10 @@ class COCDashboardWindow(QMainWindow):
         save_config(cfg)
         self.lbl_api_status.setText("Saved settings to config.local.json.")
         self._on_log("INFO", f"{time.strftime('%H:%M:%S')} [INFO] Settings saved.")
+
+    def _on_grid_toggled(self, checked: bool) -> None:
+        self.cfg.setdefault("ai", {})["coordinate_grid"] = checked
+        save_config(self.cfg)
 
     def _on_switch_toggled(self, key: str, checked: bool, source: ToggleSwitch) -> None:
         for sw in self._switch_pairs.get(key, []):
@@ -1247,16 +1275,37 @@ class COCDashboardWindow(QMainWindow):
         frame, info, status = capture_window(title)
         c = SCHEMES.get(self.theme_key, SCHEMES["night"])
         if frame is not None and info is not None:
-            pix = _bgr_to_qpixmap(frame, 680, 360)
+            show_grid = bool(self.sw_coord_grid.isChecked())
+            preview_img = (
+                draw_coordinate_grid(frame, divisions=int(self.cfg.get("ai", {}).get("grid_divisions", 10)))
+                if show_grid
+                else frame
+            )
+            pix = _bgr_to_qpixmap(preview_img, 680, 360)
             self.gpg_preview.setPixmap(pix)
-            self.dash_preview.setPixmap(_bgr_to_qpixmap(frame, 480, 260))
+            self.dash_preview.setPixmap(_bgr_to_qpixmap(preview_img, 480, 260))
             self.lbl_gpg_status.setStyleSheet(f"color: {c['success']}; font-weight: 600;")
+            grid_txt = " + 0.0-1.0 AI grid" if show_grid else ""
             self.lbl_gpg_status.setText(
-                f"Captured '{info.title}' via {status} ({frame.shape[1]}x{frame.shape[0]})."
+                f"Captured '{info.title}' via {status} ({frame.shape[1]}x{frame.shape[0]}){grid_txt}."
             )
         else:
             self.lbl_gpg_status.setStyleSheet(f"color: {c['danger']}; font-weight: 600;")
             self.lbl_gpg_status.setText(f"Capture failed: {status}")
+
+    def _zoom_out_gpg(self) -> None:
+        title = self.inp_window_title.text().strip() or "Clash of Clans"
+        info = find_game_window(title)
+        c = SCHEMES.get(self.theme_key, SCHEMES["night"])
+        if not info:
+            self.lbl_gpg_status.setStyleSheet(f"color: {c['danger']}; font-weight: 600;")
+            self.lbl_gpg_status.setText(f"Window '{title}' not found. Launch Clash of Clans first.")
+            return
+        notches = int(self.cfg.get("automation", {}).get("zoom_notches", 12))
+        zoom_out_village(info, notches=notches, focus=True)
+        self.lbl_gpg_status.setStyleSheet(f"color: {c['success']}; font-weight: 600;")
+        self.lbl_gpg_status.setText(f"Sent {notches} zoom-out wheel notches to '{info.title}'.")
+        self._on_log("ACTION", f"{time.strftime('%H:%M:%S')} [ACTION] Manual zoom-out ({notches} wheel notches).")
 
     # ------------------------------------------------------------------
     # Engine Signal Handlers
